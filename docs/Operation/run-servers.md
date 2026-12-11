@@ -55,9 +55,12 @@ writes that YAML to `outputs/startup_configs/server_gui.yaml`, and runs:
 uv run python startup_scripts/run_servers.py --yaml outputs/startup_configs/server_gui.yaml
 ```
 
-The GUI includes:
+The config list shows the files in `configs/` that `run_servers.py` accepts, and
+the GUI refuses to load any other file. **Devices** lists the loaded config's
+devices; untick one to leave it out.
 
-- YAML preview generated from the current selections.
+The GUI also includes:
+
 - Terminal output from the running process.
 - **Start** and **Stop** controls.
 - **Save current config** to write a YAML file you can reuse later.
