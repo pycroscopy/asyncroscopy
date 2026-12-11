@@ -12,6 +12,8 @@ import numpy as np
 import tifffile
 
 DEFAULT_ACQUISITION_DIR = "outputs/tiled_acquisitions"
+IMAGE_KEY = "DATA/Tiled key of an image"
+SPECTRUM_KEY = "DATA/Tiled key of a spectrum"
 
 
 def acquisition_filename(

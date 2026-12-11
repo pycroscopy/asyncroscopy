@@ -25,6 +25,7 @@ sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 
 from fastmcp.tools import ToolResult
 
+from asyncroscopy.data.data_writer import IMAGE_KEY, SPECTRUM_KEY
 from asyncroscopy.mcp.mcp_server import COMMAND_TIMEOUT_MILLIS, MCPServer
 
 
@@ -527,6 +528,26 @@ class TestMCPToolInvocation:
 
         assert wrapper() == "done"
 
+    def test_wrapper_previews_by_the_commands_out_description(self, monkeypatch) -> None:
+        monkeypatch.setattr("asyncroscopy.mcp.mcp_server.Database", lambda host, port: None)
+        cmd_info = type(
+            "CommandInfo",
+            (),
+            {
+                "in_type": tango.CmdArgType.DevVoid,
+                "out_type": tango.CmdArgType.DevString,
+                "in_type_desc": "",
+                "out_type_desc": SPECTRUM_KEY,
+            },
+        )
+        server = MCPServer("test", "localhost", 1234, **mcp_kwargs())
+        monkeypatch.setattr(server, "_fetch_spectrum_preview", lambda key: (None, "Tiled is down"))
+
+        result = server._create_wrapper(lambda: "spectrum_eds.h5", cmd_info, "Acquire", "MyClass")()
+
+        assert isinstance(result, ToolResult)
+        assert result.structured_content == {"result": "spectrum_eds.h5"}
+
 
 class TestMCPRegistration:
     def test_setup_registers_native_tools(self, monkeypatch) -> None:
@@ -622,7 +643,7 @@ class TestMCPSpectrumPreview:
         )
 
         server = MCPServer("test", "localhost", 1234, **mcp_kwargs(), verbose=False)
-        result = server._augment_with_preview("acquire_spectrum", "spectrum_eds.h5")
+        result = server._augment_with_preview(SPECTRUM_KEY, "spectrum_eds.h5")
 
         assert isinstance(result, ToolResult)
         assert result.structured_content == {"result": "spectrum_eds.h5"}
@@ -651,7 +672,7 @@ class TestMCPSpectrumPreview:
         )
 
         server = MCPServer("test", "localhost", 1234, **mcp_kwargs(), verbose=False)
-        result = server._augment_with_preview("acquire_spectrum", "spectrum_eds.h5")
+        result = server._augment_with_preview(SPECTRUM_KEY, "spectrum_eds.h5")
 
         assert isinstance(result, ToolResult)
         assert result.structured_content == {"result": "spectrum_eds.h5"}
@@ -664,6 +685,11 @@ class TestMCPSpectrumPreview:
 
         server = MCPServer("test", "localhost", 1234, **mcp_kwargs(), verbose=False)
 
-        assert server._augment_with_preview("get_stage", "[0.0,0.0]") == "[0.0,0.0]"
-        assert server._augment_with_preview("acquire_spectrum", "") == ""
-        assert server._augment_with_preview("acquire_spectrum", 42) == 42
+        assert server._augment_with_preview("", "[0.0,0.0]") == "[0.0,0.0]"
+        assert server._augment_with_preview(SPECTRUM_KEY, "") == ""
+        assert server._augment_with_preview(SPECTRUM_KEY, 42) == 42
+
+    def test_acquisition_commands_declare_what_their_key_holds(self, twin_proxy) -> None:
+        assert twin_proxy.command_query("acquire_scanned_image").out_type_desc == IMAGE_KEY
+        assert twin_proxy.command_query("acquire_camera_image").out_type_desc == IMAGE_KEY
+        assert twin_proxy.command_query("acquire_spectrum").out_type_desc == SPECTRUM_KEY

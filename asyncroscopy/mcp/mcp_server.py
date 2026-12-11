@@ -37,15 +37,7 @@ from fastmcp.server.server import Transport
 from fastmcp.utilities.types import Image as MCPImage
 
 from asyncroscopy.data.data_reader import describe_tiled_node
-
-# Tango commands that acquire and save data, returning its DATA/Tiled key as a
-# plain string. Their tool wrappers additionally fetch the array back from Tiled and
-# attach an inline PNG preview, so chat clients that already render MCP image content
-# blocks (e.g. SciAgentGUI) display the capture without any extra tool call.
-# Image commands are previewed as a grayscale rendering of the first 2D dataset;
-# spectrum commands as a plot of the first 1D dataset.
-IMAGE_PREVIEW_COMMANDS = {"acquire_camera_image", "acquire_scanned_image"}
-SPECTRUM_PREVIEW_COMMANDS = {"acquire_spectrum"}
+from asyncroscopy.data.data_writer import IMAGE_KEY, SPECTRUM_KEY
 
 # Tango's client default of 3000 ms is shorter than a real acquisition: the digital
 # twin's first acquire_camera_image takes over 3 s cold, so the call died with
@@ -341,7 +333,7 @@ class MCPServer:
                 print(f"[spectrum preview] could not build preview for {key!r}: {exc}")
             return None, f"{type(exc).__name__}: {exc}"
 
-    def _augment_with_preview(self, command_name: str, result: Any) -> Any:
+    def _augment_with_preview(self, out_description: str, result: Any) -> Any:
         """Attach an inline image preview to known acquisition commands.
 
         Returns a ToolResult with both a text content block (the Tiled key,
@@ -354,9 +346,9 @@ class MCPServer:
         """
         if not isinstance(result, str) or not result:
             return result
-        if command_name in IMAGE_PREVIEW_COMMANDS:
+        if out_description == IMAGE_KEY:
             preview, failure = self._fetch_image_preview(result)
-        elif command_name in SPECTRUM_PREVIEW_COMMANDS:
+        elif out_description == SPECTRUM_KEY:
             preview, failure = self._fetch_spectrum_preview(result)
         else:
             return result
@@ -522,7 +514,7 @@ class MCPServer:
             def wrapper():
                 result = func()
                 normalized = self._normalize_command_result(out_type, result)
-                return self._augment_with_preview(command_name, normalized)
+                return self._augment_with_preview(cmd_info.out_type_desc, normalized)
 
             params = []
             
@@ -536,7 +528,7 @@ class MCPServer:
                 
                 result = func(arg_input)
                 normalized = self._normalize_command_result(out_type, result)
-                return self._augment_with_preview(command_name, normalized)
+                return self._augment_with_preview(cmd_info.out_type_desc, normalized)
 
             # Use VAR_KEYWORD (**kwargs) to make Pydantic accept any incoming fields
             params = [inspect.Parameter("kwargs", inspect.Parameter.VAR_KEYWORD)]
@@ -548,7 +540,7 @@ class MCPServer:
                 arg = args[0] if args else kwargs.get(param_name)
                 result = func(arg)
                 normalized = self._normalize_command_result(out_type, result)
-                return self._augment_with_preview(command_name, normalized)
+                return self._augment_with_preview(cmd_info.out_type_desc, normalized)
 
             params = [inspect.Parameter(param_name, inspect.Parameter.POSITIONAL_OR_KEYWORD, annotation=arg_type)]
 
