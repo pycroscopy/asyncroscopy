@@ -37,6 +37,7 @@ from fastmcp.server.server import Transport
 from fastmcp.utilities.types import Image as MCPImage
 
 from asyncroscopy.data.data_reader import describe_tiled_node
+from asyncroscopy.data.data_writer import IMAGE_KEY, SPECTRUM_KEY
 
 
 # Tango's client default of 3000 ms is shorter than a real acquisition: the digital
@@ -329,25 +330,28 @@ class MCPServer:
                 print(f"[preview] could not build preview for {key!r}: {exc}")
             return None, f"{type(exc).__name__}: {exc}"
 
-    def _augment_with_preview(self, command_name: str, result: Any) -> Any:
-        """Attach an inline preview to ``acquire_*`` results that are Tiled data keys.
+    def _augment_with_preview(self, out_description: str, result: Any) -> Any:
+        """Attach an inline preview to commands whose ``doc_out`` declares a Tiled key.
 
         Returns a ToolResult with both a text content block (the Tiled key,
         unchanged for existing callers) and an image content block, plus
         structured_content matching the tool's auto-generated {"result": str}
         output schema — a bare (text, Image) tuple would leave structured_content
-        empty and fail client-side output-schema validation. Any other string is
-        probed the same way but returned unchanged on failure; only ``acquire_*``
-        commands report why a preview is missing.
+        empty and fail client-side output-schema validation.
         """
         if (
-            not command_name.startswith("acquire_")
-            or not isinstance(result, str)
+            not isinstance(result, str)
             or not result
             or any(c.isspace() for c in result)
         ):
             return result
-        preview, failure = self._fetch_preview(result)
+        if out_description == IMAGE_KEY:
+            kinds = ("image",)
+        elif out_description == SPECTRUM_KEY:
+            kinds = ("spectrum",)
+        else:
+            return result
+        preview, failure = self._fetch_preview(result, kinds)
         if preview is None:
             return ToolResult(
                 content=[result, f"image preview unavailable: {failure}"],
@@ -510,7 +514,7 @@ class MCPServer:
             def wrapper():
                 result = func()
                 normalized = self._normalize_command_result(out_type, result)
-                return self._augment_with_preview(command_name, normalized)
+                return self._augment_with_preview(cmd_info.out_type_desc, normalized)
 
             params = []
             
@@ -524,7 +528,7 @@ class MCPServer:
                 
                 result = func(arg_input)
                 normalized = self._normalize_command_result(out_type, result)
-                return self._augment_with_preview(command_name, normalized)
+                return self._augment_with_preview(cmd_info.out_type_desc, normalized)
 
             # Use VAR_KEYWORD (**kwargs) to make Pydantic accept any incoming fields
             params = [inspect.Parameter("kwargs", inspect.Parameter.VAR_KEYWORD)]
@@ -536,7 +540,7 @@ class MCPServer:
                 arg = args[0] if args else kwargs.get(param_name)
                 result = func(arg)
                 normalized = self._normalize_command_result(out_type, result)
-                return self._augment_with_preview(command_name, normalized)
+                return self._augment_with_preview(cmd_info.out_type_desc, normalized)
 
             params = [inspect.Parameter(param_name, inspect.Parameter.POSITIONAL_OR_KEYWORD, annotation=arg_type)]
 
