@@ -25,6 +25,7 @@ sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 
 from fastmcp.tools import ToolResult
 
+from asyncroscopy.data.data_writer import IMAGE_KEY, SPECTRUM_KEY
 from asyncroscopy.mcp.mcp_server import COMMAND_TIMEOUT_MILLIS, MCPServer
 
 
@@ -472,13 +473,6 @@ class TestMCPServerTypeMapping:
 
 
 class TestMCPToolInvocation:
-    @pytest.fixture(autouse=True)
-    def _no_tiled_probe(self, monkeypatch) -> None:
-        # String results are probed in Tiled for previews but this takes a while so we skip it
-        monkeypatch.setattr(
-            MCPServer, "_fetch_preview", lambda self, key, kinds=(): (None, "stubbed")
-        )
-
     def test_wrapper_supports_positional_and_keyword(self, monkeypatch) -> None:
         # Mock Database and DeviceProxy to avoid connection errors
         monkeypatch.setattr("asyncroscopy.mcp.mcp_server.Database", lambda host, port: None)
@@ -533,6 +527,26 @@ class TestMCPToolInvocation:
         wrapper = server._create_wrapper(mock_func, cmd_info, "VoidCmd", "MyClass")
 
         assert wrapper() == "done"
+
+    def test_wrapper_previews__commands_out_desc(self, monkeypatch) -> None:
+        monkeypatch.setattr("asyncroscopy.mcp.mcp_server.Database", lambda host, port: None)
+        cmd_info = type(
+            "CommandInfo",
+            (),
+            {
+                "in_type": tango.CmdArgType.DevVoid,
+                "out_type": tango.CmdArgType.DevString,
+                "in_type_desc": "",
+                "out_type_desc": SPECTRUM_KEY,
+            },
+        )
+        server = MCPServer("test", "localhost", 1234, **mcp_kwargs())
+        monkeypatch.setattr(server, "_fetch_preview", lambda key, kinds=(): (None, "Tiled is down"))
+
+        result = server._create_wrapper(lambda: "spectrum_eds.h5", cmd_info, "Acquire", "MyClass")()
+
+        assert isinstance(result, ToolResult)
+        assert result.structured_content == {"result": "spectrum_eds.h5"}
 
 
 class TestMCPRegistration:
@@ -629,7 +643,7 @@ class TestMCPSpectrumPreview:
         )
 
         server = MCPServer("test", "localhost", 1234, **mcp_kwargs(), verbose=False)
-        result = server._augment_with_preview("acquire_spectrum", "spectrum_eds.h5")
+        result = server._augment_with_preview(SPECTRUM_KEY, "spectrum_eds.h5")
 
         assert isinstance(result, ToolResult)
         assert result.structured_content == {"result": "spectrum_eds.h5"}
@@ -658,22 +672,27 @@ class TestMCPSpectrumPreview:
         )
 
         server = MCPServer("test", "localhost", 1234, **mcp_kwargs(), verbose=False)
-        result = server._augment_with_preview("acquire_spectrum", "spectrum_eds.h5")
+        result = server._augment_with_preview(SPECTRUM_KEY, "spectrum_eds.h5")
 
         assert isinstance(result, ToolResult)
         assert result.structured_content == {"result": "spectrum_eds.h5"}
         texts = [getattr(block, "text", "") for block in result.content]
         assert any("image preview unavailable" in text for text in texts)
-        assert any("no 2D or 1D dataset" in text for text in texts)
+        assert any("no 1D dataset" in text for text in texts)
 
     def test_unrelated_commands_keep_plain_results(self, monkeypatch) -> None:
         monkeypatch.setattr("asyncroscopy.mcp.mcp_server.Database", lambda host, port: None)
 
         server = MCPServer("test", "localhost", 1234, **mcp_kwargs(), verbose=False)
 
-        assert server._augment_with_preview("get_stage", "[0.0,0.0]") == "[0.0,0.0]"
-        assert server._augment_with_preview("acquire_spectrum", "") == ""
-        assert server._augment_with_preview("acquire_spectrum", 42) == 42
+        assert server._augment_with_preview("", "[0.0,0.0]") == "[0.0,0.0]"
+        assert server._augment_with_preview(SPECTRUM_KEY, "") == ""
+        assert server._augment_with_preview(SPECTRUM_KEY, 42) == 42
+
+    def test_acquisition_commands_declare_what_their_key_holds(self, twin_proxy) -> None:
+        assert twin_proxy.command_query("acquire_scanned_image").out_type_desc == IMAGE_KEY
+        assert twin_proxy.command_query("acquire_camera_image").out_type_desc == IMAGE_KEY
+        assert twin_proxy.command_query("acquire_spectrum").out_type_desc == SPECTRUM_KEY
 
 
 class TestMCPPreviewDetection:
@@ -710,7 +729,7 @@ class TestMCPPreviewDetection:
     def test_new_command_name_with_2d_key_gets_image_preview(self, monkeypatch) -> None:
         server, _ = self._server(monkeypatch, {"img.h5": np.arange(16.0).reshape(4, 4)})
 
-        result = server._augment_with_preview("acquire_something_new", "img.h5")
+        result = server._augment_with_preview(IMAGE_KEY, "img.h5")
 
         assert isinstance(result, ToolResult)
         assert [b for b in result.content if getattr(b, "type", "") == "image"]
@@ -718,21 +737,21 @@ class TestMCPPreviewDetection:
     def test_non_key_string_skips_tiled(self, monkeypatch) -> None:
         server, proxy = self._server(monkeypatch, {})
 
-        assert server._augment_with_preview("get_status", "all systems nominal") == (
+        assert server._augment_with_preview(IMAGE_KEY, "all systems nominal") == (
             "all systems nominal"
         )
         assert proxy.calls == 0
 
-    def test_non_acquire_command_never_touches_tiled(self, monkeypatch) -> None:
+    def test_command_without_doc_out_never_touches_tiled(self, monkeypatch) -> None:
         server, proxy = self._server(monkeypatch, {"img.h5": np.arange(16.0).reshape(4, 4)})
 
-        assert server._augment_with_preview("get_status", "img.h5") == "img.h5"
+        assert server._augment_with_preview("", "img.h5") == "img.h5"
         assert proxy.calls == 0
 
     def test_3d_dataset_gets_no_preview(self, monkeypatch) -> None:
         server, _ = self._server(monkeypatch, {"cube.h5": np.zeros((2, 3, 4))})
 
-        assert server._augment_with_preview("get_cube", "cube.h5") == "cube.h5"
-        result = server._augment_with_preview("acquire_cube", "cube.h5")
+        assert server._augment_with_preview("", "cube.h5") == "cube.h5"
+        result = server._augment_with_preview(IMAGE_KEY, "cube.h5")
         assert isinstance(result, ToolResult)
         assert not [b for b in result.content if getattr(b, "type", "") == "image"]
