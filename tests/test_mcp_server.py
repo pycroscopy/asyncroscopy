@@ -528,7 +528,7 @@ class TestMCPToolInvocation:
 
         assert wrapper() == "done"
 
-    def test_wrapper_previews_by_the_commands_out_description(self, monkeypatch) -> None:
+    def test_wrapper_previews__commands_out_desc(self, monkeypatch) -> None:
         monkeypatch.setattr("asyncroscopy.mcp.mcp_server.Database", lambda host, port: None)
         cmd_info = type(
             "CommandInfo",
@@ -541,7 +541,7 @@ class TestMCPToolInvocation:
             },
         )
         server = MCPServer("test", "localhost", 1234, **mcp_kwargs())
-        monkeypatch.setattr(server, "_fetch_spectrum_preview", lambda key: (None, "Tiled is down"))
+        monkeypatch.setattr(server, "_fetch_preview", lambda key, kinds=(): (None, "Tiled is down"))
 
         result = server._create_wrapper(lambda: "spectrum_eds.h5", cmd_info, "Acquire", "MyClass")()
 
@@ -693,3 +693,65 @@ class TestMCPSpectrumPreview:
         assert twin_proxy.command_query("acquire_scanned_image").out_type_desc == IMAGE_KEY
         assert twin_proxy.command_query("acquire_camera_image").out_type_desc == IMAGE_KEY
         assert twin_proxy.command_query("acquire_spectrum").out_type_desc == SPECTRUM_KEY
+
+
+class TestMCPPreviewDetection:
+    """Test suite for previews of acquired Tiled items."""
+
+    @staticmethod
+    def _server(monkeypatch, nodes: dict):
+        class FakeDataProxy:
+            calls = 0
+
+            def get_config(self):
+                FakeDataProxy.calls += 1
+                return json.dumps({"uri": "http://microscope:9091"})
+
+        class Leaf:
+            metadata: dict = {}
+
+            def __init__(self, array):
+                self._array = array
+
+            def read(self):
+                return self._array
+
+        monkeypatch.setattr("asyncroscopy.mcp.mcp_server.Database", lambda host, port: None)
+        monkeypatch.setattr(
+            "asyncroscopy.mcp.mcp_server.DeviceProxy", lambda address: FakeDataProxy()
+        )
+        monkeypatch.setattr(
+            "asyncroscopy.mcp.mcp_server.from_uri",
+            lambda uri: {key: Leaf(arr) for key, arr in nodes.items()},
+        )
+        return MCPServer("test", "localhost", 1234, **mcp_kwargs(), verbose=False), FakeDataProxy
+
+    def test_new_command_name_with_2d_key_gets_image_preview(self, monkeypatch) -> None:
+        server, _ = self._server(monkeypatch, {"img.h5": np.arange(16.0).reshape(4, 4)})
+
+        result = server._augment_with_preview(IMAGE_KEY, "img.h5")
+
+        assert isinstance(result, ToolResult)
+        assert [b for b in result.content if getattr(b, "type", "") == "image"]
+
+    def test_non_key_string_skips_tiled(self, monkeypatch) -> None:
+        server, proxy = self._server(monkeypatch, {})
+
+        assert server._augment_with_preview(IMAGE_KEY, "all systems nominal") == (
+            "all systems nominal"
+        )
+        assert proxy.calls == 0
+
+    def test_command_without_doc_out_never_touches_tiled(self, monkeypatch) -> None:
+        server, proxy = self._server(monkeypatch, {"img.h5": np.arange(16.0).reshape(4, 4)})
+
+        assert server._augment_with_preview("", "img.h5") == "img.h5"
+        assert proxy.calls == 0
+
+    def test_3d_dataset_gets_no_preview(self, monkeypatch) -> None:
+        server, _ = self._server(monkeypatch, {"cube.h5": np.zeros((2, 3, 4))})
+
+        assert server._augment_with_preview("", "cube.h5") == "cube.h5"
+        result = server._augment_with_preview(IMAGE_KEY, "cube.h5")
+        assert isinstance(result, ToolResult)
+        assert not [b for b in result.content if getattr(b, "type", "") == "image"]
