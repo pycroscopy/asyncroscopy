@@ -13,6 +13,7 @@ import base64
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Generator
+from types import SimpleNamespace
 
 import pytest
 import tango
@@ -20,6 +21,7 @@ import tango
 import asyncio
 
 import numpy as np
+from fastmcp import Client
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 
@@ -565,6 +567,341 @@ class TestMCPRegistration:
         server.setup(print_summary=False)
 
         assert set(calls) == {"get_data_from_key", "list_devices"}
+
+
+@pytest.fixture
+def discovery_server(monkeypatch):
+    names = [
+        "lab/scan/one",
+        "lab/scan/two",
+        "other/scan/one",
+        "lab/beam/main",
+        "lab/microscope/main",
+        "lab/blocked/main",
+        "lab/broken/main",
+        "tango://localhost:10000/dserver/test/main",
+    ]
+    reads = []
+    property_reads = []
+    properties = {
+        "lab/microscope/main": {
+            "scan_device_address": [
+                None, "tango://[invalid/lab/scan/one", "", " / ",
+                " TANGO://localhost:10000/LAB/SCAN/ONE?dbase=yes ", "lab/scan/two",
+            ],
+            "backup_device_address": "lab/scan/one",
+            "unrelated": ["other/scan/one"],
+        },
+        "lab/blocked/main": {"scan_device_address": ["lab/scan/one"]},
+    }
+
+    class FakeDb:
+        def get_device_exported(self, pattern):
+            return type("Result", (), {"value_string": names})()
+
+        def get_device_property_list(self, name, pattern):
+            property_reads.append(name)
+            assert pattern == "*_device_address"
+            if name == "lab/broken/main":
+                raise RuntimeError("database unavailable")
+            if name == "lab/beam/main":
+                return ["camera_device_address"]
+            return list(properties.get(name, {}))
+
+        def get_device_property(self, name, keys):
+            if name == "lab/beam/main":
+                raise RuntimeError("property unavailable")
+            return properties[name]
+
+    class FakeProxy:
+        def __init__(self, name):
+            self.name = name
+
+        def set_timeout_millis(self, millis):
+            assert millis == COMMAND_TIMEOUT_MILLIS
+
+        def info(self):
+            if self.name == "lab/broken/main":
+                raise RuntimeError("offline")
+            cls = "Scan" if "/scan/" in self.name or "/beam/" in self.name else (
+                "Blocked" if "/blocked/" in self.name else "Microscope"
+            )
+            return type("Info", (), {"dev_class": cls})()
+
+        def read_attribute(self, name):
+            reads.append((self.name, name))
+            if self.name != "lab/microscope/main":
+                raise RuntimeError("attribute missing")
+            return type("Attribute", (), {"value": "STEM"})()
+
+        def command_list_query(self):
+            return [type("Command", (), {
+                "cmd_name": name,
+                "in_type": tango.CmdArgType.DevVoid,
+                "out_type": tango.CmdArgType.DevString,
+                "in_type_desc": "",
+                "out_type_desc": "",
+            })() for name in ("Acquire", "Status")]
+
+        def Acquire(self):
+            return self.name
+
+        def Status(self):
+            return self.name
+
+    monkeypatch.setattr("asyncroscopy.mcp.mcp_server.Database", lambda host, port: FakeDb())
+    monkeypatch.setattr("asyncroscopy.mcp.mcp_server.DeviceProxy", FakeProxy)
+    server = MCPServer(
+        "test", "localhost", 1234,
+        **mcp_kwargs(blocked_classes=["blocked"], blocked_functions={"*": ["Status"]}),
+        verbose=False,
+    )
+    return server, reads, property_reads
+
+
+def test_discovery_metadata_and_multiple_devices_over_mcp(discovery_server):
+    server, reads, property_reads = discovery_server
+    server.setup(print_summary=False)
+
+    async def check_client():
+        async with Client(server.mcp) as client:
+            tools = {tool.name: tool for tool in await client.list_tools()}
+            assert set(tools) == {
+                "get_data_from_key", "list_devices", "Microscope_Acquire",
+                "Scan_scan_one_Acquire", "Scan_scan_two_Acquire", "Scan_scan_one_Acquire_2",
+                "Scan_beam_Acquire",
+            }
+            expected = {
+                "Scan_scan_one_Acquire": ("lab/scan/one", ["lab/blocked/main", "lab/microscope/main"]),
+                "Scan_scan_two_Acquire": ("lab/scan/two", ["lab/microscope/main"]),
+                "Scan_scan_one_Acquire_2": ("other/scan/one", []),
+                "Scan_beam_Acquire": ("lab/beam/main", []),
+                "Microscope_Acquire": ("lab/microscope/main", []),
+            }
+            for name, (device, used_by) in expected.items():
+                metadata = tools[name].meta["asyncroscopy"]
+                assert metadata == {
+                    "device": device,
+                    "device_class": "Microscope" if device == "lab/microscope/main" else "Scan",
+                    "command": "Acquire",
+                    "instrument_type": "STEM" if device == "lab/microscope/main" else None,
+                    "used_by": used_by,
+                }
+                result = await client.call_tool(name, {})
+                assert result.structured_content == {"result": device}
+            assert not (tools["list_devices"].meta or {}).get("asyncroscopy")
+
+    asyncio.run(check_client())
+    assert sorted(reads) == sorted((name, "instrument_type") for name in (
+        "lab/scan/one", "lab/scan/two", "other/scan/one", "lab/beam/main", "lab/microscope/main"
+    ))
+    assert len(property_reads) == 7
+
+
+def test_metadata_is_read_once_for_multiple_commands(discovery_server):
+    server, reads, _ = discovery_server
+    server.blocked_functions = {}
+    server.setup(print_summary=False)
+    tools = asyncio.run(server.mcp.list_tools())
+    microscope_tools = [tool for tool in tools if tool.name.startswith("Microscope_")]
+    assert {tool.name for tool in microscope_tools} == {"Microscope_Acquire", "Microscope_Status"}
+    assert all(tool.meta["asyncroscopy"]["instrument_type"] == "STEM" for tool in microscope_tools)
+    assert reads.count(("lab/microscope/main", "instrument_type")) == 1
+
+
+@pytest.mark.parametrize("allowed", ["Acquire", "Microscope.Acquire", "Other.Acquire"])
+def test_allowlist_matches_command_suffix_across_classes(discovery_server, allowed):
+    server, _, _ = discovery_server
+    server.include_only_functions = [allowed]
+    server.setup(print_summary=False)
+    tools = asyncio.run(server.mcp.list_tools())
+    assert {tool.name for tool in tools} == {
+        "get_data_from_key", "list_devices", "Microscope_Acquire", "Scan_beam_Acquire",
+        "Scan_scan_one_Acquire", "Scan_scan_one_Acquire_2", "Scan_scan_two_Acquire",
+    }
+
+
+@pytest.mark.parametrize("address, expected", [
+    (" LAB/SCAN/ONE/ ", "lab/scan/one"),
+    ("TANGO://localhost:10000/LAB/SCAN/ONE#dbase=no", "lab/scan/one"),
+    ("tango://[invalid/lab/scan/one", ""),
+    ("tango://localhost:10000/", ""),
+    (None, ""),
+])
+def test_normalize_device_name(address, expected):
+    assert MCPServer._normalize_device_name(address) == expected
+
+
+def test_allowlist_excludes_unmatched_commands(discovery_server):
+    server, _, _ = discovery_server
+    server.include_only_functions = ["Other.Missing"]
+    server.setup(print_summary=False)
+    tools = asyncio.run(server.mcp.list_tools())
+    assert {tool.name for tool in tools} == {"get_data_from_key", "list_devices"}
+
+
+def test_class_blocklist_filters_each_device(discovery_server):
+    server, _, _ = discovery_server
+    server.blocked_functions = {"Scan": ["Acquire", "Status"]}
+    server.setup(print_summary=False)
+    tools = asyncio.run(server.mcp.list_tools())
+    assert {tool.name for tool in tools} == {
+        "get_data_from_key", "list_devices", "Microscope_Acquire", "Microscope_Status"
+    }
+
+
+@pytest.fixture
+def multi_microscope_server(monkeypatch):
+    devices = {
+        "lab/stem/one": "STEMMicroscope",
+        "lab/stem/two": "STEMMicroscope",
+        "lab/spm/main": "SPMMicroscope",
+        "lab/scan/one": "SCAN",
+        "lab/scan/two": "SCAN",
+    }
+    commands = {
+        "STEMMicroscope": ("Connect", "Disconnect", "GetStatus"),
+        "SPMMicroscope": ("Connect", "Disconnect", "GetStatus"),
+        "SCAN": ("ReadScan",),
+    }
+    proxies = []
+
+    class FakeDb:
+        configured = list(devices)
+        properties = {
+            "lab/stem/one": {"scan_device_address": ["TANGO://localhost:10000/LAB/SCAN/ONE"]},
+            "lab/stem/two": {"scan_device_address": ["lab/scan/two"]},
+            "lab/stem/offline": {"scan_device_address": ["lab/scan/one"]},
+        }
+
+        def get_device_exported(self, pattern):
+            assert pattern == "*"
+            return SimpleNamespace(value_string=list(devices))
+
+        def get_device_name(self, server, device_class):
+            assert (server, device_class) == ("*", "*")
+            return self.configured
+
+        def get_device_property_list(self, name, pattern):
+            assert pattern == "*_device_address"
+            return list(self.properties.get(name, {}))
+
+        def get_device_property(self, name, keys):
+            return self.properties[name]
+
+    class FakeProxy:
+        def __init__(self, name):
+            proxies.append(name)
+            self.name = name
+            self.device_class = devices[name]
+
+        def set_timeout_millis(self, millis):
+            pass
+
+        def info(self):
+            return SimpleNamespace(dev_class=self.device_class)
+
+        def read_attribute(self, name):
+            if self.device_class == "SCAN":
+                raise RuntimeError("no instrument type")
+            return SimpleNamespace(value="STEM" if self.device_class == "STEMMicroscope" else "SPM")
+
+        def command_list_query(self):
+            return [SimpleNamespace(
+                cmd_name=name, in_type=tango.CmdArgType.DevVoid,
+                out_type=tango.CmdArgType.DevString, in_type_desc="", out_type_desc="",
+            ) for name in commands[self.device_class]]
+
+        def __getattr__(self, name):
+            if name not in commands[self.device_class]:
+                raise AttributeError(name)
+            return lambda: f"{self.name}:{name}"
+
+    db = FakeDb()
+    monkeypatch.setattr("asyncroscopy.mcp.mcp_server.Database", lambda host, port: db)
+    monkeypatch.setattr("asyncroscopy.mcp.mcp_server.DeviceProxy", FakeProxy)
+    server = MCPServer("test", "localhost", 1234, **mcp_kwargs(), verbose=False)
+    return server, db, proxies
+
+
+def test_different_microscope_classes_expose_same_base_commands(multi_microscope_server):
+    server, _, _ = multi_microscope_server
+    server.setup(print_summary=False)
+
+    async def check():
+        async with Client(server.mcp) as client:
+            tools = await client.list_tools()
+            for command in ("Connect", "Disconnect", "GetStatus"):
+                matching = [tool for tool in tools if (tool.meta or {}).get("asyncroscopy", {}).get("command") == command]
+                assert len(matching) == 3
+                assert len({tool.name for tool in matching}) == 3
+                assert {tool.meta["asyncroscopy"]["device_class"] for tool in matching} == {
+                    "STEMMicroscope", "SPMMicroscope"
+                }
+                assert {tool.meta["asyncroscopy"]["instrument_type"] for tool in matching} == {"STEM", "SPM"}
+
+    asyncio.run(check())
+
+
+def test_same_class_microscopes_keep_and_route_all_commands(multi_microscope_server):
+    server, _, _ = multi_microscope_server
+    server.setup(print_summary=False)
+
+    async def check():
+        async with Client(server.mcp) as client:
+            tools = await client.list_tools()
+            for device in ("lab/stem/one", "lab/stem/two"):
+                own_tools = [tool for tool in tools if (tool.meta or {}).get("asyncroscopy", {}).get("device") == device]
+                assert {tool.meta["asyncroscopy"]["command"] for tool in own_tools} == {
+                    "Connect", "Disconnect", "GetStatus"
+                }
+                for tool in own_tools:
+                    command = tool.meta["asyncroscopy"]["command"]
+                    result = await client.call_tool(tool.name, {})
+                    assert result.structured_content == {"result": f"{device}:{command}"}
+
+    asyncio.run(check())
+
+
+def test_scan_devices_identify_their_own_microscope(multi_microscope_server):
+    server, _, _ = multi_microscope_server
+    server.setup(print_summary=False)
+    tools = asyncio.run(server.mcp.list_tools())
+    scan_metadata = {
+        tool.meta["asyncroscopy"]["device"]: tool.meta["asyncroscopy"]
+        for tool in tools
+        if (tool.meta or {}).get("asyncroscopy", {}).get("device_class") == "SCAN"
+    }
+    assert {device: metadata["used_by"] for device, metadata in scan_metadata.items()} == {
+        "lab/scan/one": ["lab/stem/one"],
+        "lab/scan/two": ["lab/stem/two"],
+    }
+
+
+def test_nonexported_instrument_contributes_dependencies_but_no_tools(multi_microscope_server):
+    server, db, proxies = multi_microscope_server
+    db.configured = ["lab/stem/offline"]
+    server.setup(print_summary=False)
+    tools = asyncio.run(server.mcp.list_tools())
+    metadata = [(tool.meta or {}).get("asyncroscopy") for tool in tools]
+    scan = next(item for item in metadata if item and item["device"] == "lab/scan/one")
+    assert scan["used_by"] == ["lab/stem/offline", "lab/stem/one"]
+    assert all(not item or item["device"] != "lab/stem/offline" for item in metadata)
+    assert "lab/stem/offline" not in proxies
+
+
+def test_configured_device_list_failure_falls_back_to_exported(multi_microscope_server, monkeypatch):
+    server, db, _ = multi_microscope_server
+
+    def fail(*args):
+        raise RuntimeError("database enumeration unavailable")
+
+    monkeypatch.setattr(db, "get_device_name", fail)
+    server.setup(print_summary=False)
+    tools = asyncio.run(server.mcp.list_tools())
+    scan = next(tool.meta["asyncroscopy"] for tool in tools
+                if (tool.meta or {}).get("asyncroscopy", {}).get("device") == "lab/scan/one")
+    assert scan["used_by"] == ["lab/stem/one"]
 
 
 class TestMCPCommandTimeout:

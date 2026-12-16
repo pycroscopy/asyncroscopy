@@ -5,7 +5,7 @@ these attributes through a DeviceProxy when acquiring a camera image.
 """
 
 from tango import AttrWriteType, DevState
-from tango.server import Device, attribute
+from tango.server import Device, attribute, command
 
 
 class CAMERA(Device):
@@ -103,12 +103,16 @@ class CAMERA(Device):
         return self._exposure_time
 
     def write_exposure_time(self, value: float) -> None:
+        if not 1e-7 <= value <= 10:
+            raise ValueError("exposure_time must be between 1e-7 and 10 seconds")
         self._exposure_time = value
 
     def read_imsize(self) -> int:
         return self._imsize
 
     def write_imsize(self, value: int) -> None:
+        if value <= 0:
+            raise ValueError("imsize must be a positive number of pixels")
         self._imsize = value
 
     def read_readout_area(self) -> str:
@@ -150,6 +154,14 @@ class CAMERA(Device):
                 f"Unsupported output_format {value!r}; expected '.h5' or '.tiff'"
             )
         self._output_format = value
+
+    @command(dtype_in=int, doc_in="Image width in pixels; must be positive.")
+    def set_imsize(self, imsize: int) -> None:
+        self.write_imsize(imsize)
+
+    @command(dtype_in=float, doc_in="Exposure time in seconds (1e-7 to 10).")
+    def set_exposure_time(self, exposure_time: float) -> None:
+        self.write_exposure_time(exposure_time)
 
 
 # ----------------------------------------------------------------------

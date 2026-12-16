@@ -79,6 +79,8 @@ class SCAN(Device):
         return self._imsize
 
     def write_imsize(self, value: int) -> None:
+        if value <= 0:
+            raise ValueError("imsize must be a positive number of pixels")
         self._imsize = value
 
     def read_scan_region(self) -> list[float]:
@@ -117,13 +119,17 @@ class SCAN(Device):
     # ------------------------------------------------------------------
     # Commands
     # ------------------------------------------------------------------
-    @command(dtype_in=float)
+    @command(dtype_in=float, doc_in="Dwell time per pixel in seconds.")
     def set_dwell_time(self, dwell_time: float) -> None:
         self.write_dwell_time(dwell_time)
 
-    @command(dtype_out=float)
+    @command(dtype_out=float, doc_out="Dwell time per pixel in seconds.")
     def get_dwell_time(self) -> float:
         return self.read_dwell_time()
+
+    @command(dtype_in=int, doc_in="Image width in pixels; must be positive.")
+    def set_imsize(self, imsize: int) -> None:
+        self.write_imsize(imsize)
 
 # ----------------------------------------------------------------------
 # Server entry point

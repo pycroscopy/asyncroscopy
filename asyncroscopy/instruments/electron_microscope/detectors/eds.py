@@ -61,11 +61,11 @@ class EDS(Device):
     # ------------------------------------------------------------------
     # Attribute read / write
     # ------------------------------------------------------------------
-    @command(dtype_out=float)
+    @command(dtype_out=float, doc_out="EDS exposure time in seconds.")
     def get_eds_exposure_time(self) -> float:
         return self.read_exposure_time()
     
-    @command(dtype_in=float)
+    @command(dtype_in=float, doc_in="EDS exposure time in seconds.")
     def set_eds_exposure_time(self, value: float) -> None:
         self.write_exposure_time(value)
     
