@@ -37,15 +37,8 @@ from fastmcp.server.server import Transport
 from fastmcp.utilities.types import Image as MCPImage
 
 from asyncroscopy.data.data_reader import describe_tiled_node
+from asyncroscopy.data.data_writer import IMAGE_KEY, SPECTRUM_KEY
 
-# Tango commands that acquire and save data, returning its DATA/Tiled key as a
-# plain string. Their tool wrappers additionally fetch the array back from Tiled and
-# attach an inline PNG preview, so chat clients that already render MCP image content
-# blocks (e.g. SciAgentGUI) display the capture without any extra tool call.
-# Image commands are previewed as a grayscale rendering of the first 2D dataset;
-# spectrum commands as a plot of the first 1D dataset.
-IMAGE_PREVIEW_COMMANDS = {"acquire_camera_image", "acquire_scanned_image"}
-SPECTRUM_PREVIEW_COMMANDS = {"acquire_spectrum"}
 
 # Tango's client default of 3000 ms is shorter than a real acquisition: the digital
 # twin's first acquire_camera_image takes over 3 s cold, so the call died with
@@ -211,26 +204,6 @@ class MCPServer:
             raise RuntimeError("the DATA device's config carries no Tiled uri")
         return from_uri(uri)[key]
 
-    def _fetch_image_preview(self, key: str) -> tuple[MCPImage | None, str | None]:
-        """Fetch a captured image from Tiled and render it as a PNG preview.
-
-        Returns (preview, None) on success and (None, reason) on any failure
-        (unreachable Tiled server, key not yet registered, no 2D dataset found),
-        so the acquisition tool can still return its text key and state why no
-        preview accompanies it. Swallowing the reason made a Tiled outage
-        indistinguishable from a command that never produces images.
-        """
-        try:
-            node = self._resolve_tiled_node(key)
-            array = self._find_first_2d_array(node, prefer_key="image")
-            if array is None:
-                return None, f"no 2D dataset was found under key {key!r} in Tiled"
-            return MCPImage(data=self._array_to_png_bytes(array), format="png"), None
-        except Exception as exc:
-            if self.verbose:
-                print(f"[image preview] could not build preview for {key!r}: {exc}")
-            return None, f"{type(exc).__name__}: {exc}"
-
     @staticmethod
     def _find_first_1d_array(
         node: Any, prefer_key: str | None = None
@@ -321,45 +294,64 @@ class MCPServer:
         finally:
             plt.close(figure)
 
-    def _fetch_spectrum_preview(self, key: str) -> tuple[MCPImage | None, str | None]:
-        """Fetch an acquired spectrum from Tiled and render it as a PNG plot.
+    def _fetch_image_preview(self, key: str) -> tuple[MCPImage | None, str | None]:
+        """Render the first 2D dataset under a Tiled key as a PNG: (preview, None) or (None, reason)."""
+        return self._fetch_preview(key, ("image",))
 
-        Same contract as _fetch_image_preview: (preview, None) on success,
-        (None, reason) on failure so the tool result states why no preview
-        accompanies the key.
+    def _fetch_spectrum_preview(self, key: str) -> tuple[MCPImage | None, str | None]:
+        """Render the first 1D dataset under a Tiled key as a PNG plot: (preview, None) or (None, reason)."""
+        return self._fetch_preview(key, ("spectrum",))
+
+    def _fetch_preview(
+        self, key: str, kinds: tuple[str, ...] = ("image", "spectrum")
+    ) -> tuple[MCPImage | None, str | None]:
+        """Resolve a Tiled key once and render the first kind of dataset found, in order.
+
+        Returns (preview, None) on success and (None, reason) on any failure
+        (unreachable Tiled server, unknown key, no matching dataset).
         """
         try:
             node = self._resolve_tiled_node(key)
-            found = self._find_first_1d_array(node, prefer_key="spectrum")
-            if found is None:
-                return None, f"no 1D dataset was found under key {key!r} in Tiled"
-            array, metadata = found
-            labels = self._element_labels(metadata)
-            return MCPImage(data=self._spectrum_to_png_bytes(array, labels), format="png"), None
+            if "image" in kinds:
+                array = self._find_first_2d_array(node, prefer_key="image")
+                if array is not None:
+                    return MCPImage(data=self._array_to_png_bytes(array), format="png"), None
+            if "spectrum" in kinds:
+                found = self._find_first_1d_array(node, prefer_key="spectrum")
+                if found is not None:
+                    array, metadata = found
+                    labels = self._element_labels(metadata)
+                    png = self._spectrum_to_png_bytes(array, labels)
+                    return MCPImage(data=png, format="png"), None
+            dims = " or ".join({"image": "2D", "spectrum": "1D"}[k] for k in kinds)
+            return None, f"no {dims} dataset was found under key {key!r} in Tiled"
         except Exception as exc:
             if self.verbose:
-                print(f"[spectrum preview] could not build preview for {key!r}: {exc}")
+                print(f"[preview] could not build preview for {key!r}: {exc}")
             return None, f"{type(exc).__name__}: {exc}"
 
-    def _augment_with_preview(self, command_name: str, result: Any) -> Any:
-        """Attach an inline image preview to known acquisition commands.
+    def _augment_with_preview(self, out_description: str, result: Any) -> Any:
+        """Attach an inline preview to commands whose ``doc_out`` declares a Tiled key.
 
         Returns a ToolResult with both a text content block (the Tiled key,
         unchanged for existing callers) and an image content block, plus
         structured_content matching the tool's auto-generated {"result": str}
         output schema — a bare (text, Image) tuple would leave structured_content
-        empty and fail client-side output-schema validation. When the preview
-        cannot be built, a text block states the reason instead of the image, so
-        the failure is visible to the operator and the model rather than silent.
+        empty and fail client-side output-schema validation.
         """
-        if not isinstance(result, str) or not result:
+        if (
+            not isinstance(result, str)
+            or not result
+            or any(c.isspace() for c in result)
+        ):
             return result
-        if command_name in IMAGE_PREVIEW_COMMANDS:
-            preview, failure = self._fetch_image_preview(result)
-        elif command_name in SPECTRUM_PREVIEW_COMMANDS:
-            preview, failure = self._fetch_spectrum_preview(result)
+        if out_description == IMAGE_KEY:
+            kinds = ("image",)
+        elif out_description == SPECTRUM_KEY:
+            kinds = ("spectrum",)
         else:
             return result
+        preview, failure = self._fetch_preview(result, kinds)
         if preview is None:
             return ToolResult(
                 content=[result, f"image preview unavailable: {failure}"],
@@ -522,7 +514,7 @@ class MCPServer:
             def wrapper():
                 result = func()
                 normalized = self._normalize_command_result(out_type, result)
-                return self._augment_with_preview(command_name, normalized)
+                return self._augment_with_preview(cmd_info.out_type_desc, normalized)
 
             params = []
             
@@ -536,7 +528,7 @@ class MCPServer:
                 
                 result = func(arg_input)
                 normalized = self._normalize_command_result(out_type, result)
-                return self._augment_with_preview(command_name, normalized)
+                return self._augment_with_preview(cmd_info.out_type_desc, normalized)
 
             # Use VAR_KEYWORD (**kwargs) to make Pydantic accept any incoming fields
             params = [inspect.Parameter("kwargs", inspect.Parameter.VAR_KEYWORD)]
@@ -548,7 +540,7 @@ class MCPServer:
                 arg = args[0] if args else kwargs.get(param_name)
                 result = func(arg)
                 normalized = self._normalize_command_result(out_type, result)
-                return self._augment_with_preview(command_name, normalized)
+                return self._augment_with_preview(cmd_info.out_type_desc, normalized)
 
             params = [inspect.Parameter(param_name, inspect.Parameter.POSITIONAL_OR_KEYWORD, annotation=arg_type)]
 

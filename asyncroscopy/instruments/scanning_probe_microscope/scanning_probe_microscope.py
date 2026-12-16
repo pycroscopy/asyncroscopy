@@ -18,6 +18,7 @@ from abc import abstractmethod
 
 import tango
 
+from asyncroscopy.data.data_writer import IMAGE_KEY, SPECTRUM_KEY
 from asyncroscopy.instruments.instrument import Instrument
 
 class SPMMode(enum.IntEnum):
@@ -183,12 +184,12 @@ class SPMMicroscope(Instrument):
     # ------------------------------------------------------------------
     # Commands — delegators to sub-devices
     # ------------------------------------------------------------------
-    @tango.server.command(dtype_out=str)
+    @tango.server.command(dtype_out=str, doc_out=IMAGE_KEY)
     def acquire_scan(self) -> str:
         """Acquire a scan using SCAN device settings; returns a DATA/Tiled uid."""
         return self._get_proxy('scan').acquire_scan()
     
-    @tango.server.command(dtype_out=str)
+    @tango.server.command(dtype_out=str, doc_out=SPECTRUM_KEY)
     def acquire_spectrum(self) -> str:
         """Acquire a spectrum using SPECTROSCOPY device settings; returns a DATA/Tiled uid."""
         return self._get_proxy('spectroscopy').acquire_spectrum()
