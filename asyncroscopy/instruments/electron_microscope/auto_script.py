@@ -17,6 +17,7 @@ DATA/Tiled unique id for that saved acquisition.
 """
 
 import json
+import math
 import time
 from pathlib import Path
 
@@ -574,6 +575,10 @@ class AutoScriptMicroscope(ElectronMicroscope):
             status['magnification_steps'] = sorted(
                 float(step.nominal) for step in self._microscope.optics.magnification.available_values
             )
+            try:
+                status['beam_diameter'] = float(self._microscope.optics.beam_diameter)
+            except ApplicationServerException:
+                pass  # AutoScript offers it only on microscopes with three condenser lenses
         status['scan'] = {'supported_imsizes': ImageSize.get_all_items()}
         camera = self._detector_proxies.get('camera')
         if camera is not None:
@@ -697,7 +702,36 @@ class AutoScriptMicroscope(ElectronMicroscope):
             raise
 
     def _set_intensity(self, intensity: float) -> None:
-        self._microscope.optics.intensity = float(intensity)
+        optics = self._microscope.optics
+        optics.intensity = float(intensity)
+        actual = float(optics.intensity)
+        if abs(actual - intensity) <= 1e-3:
+            return
+        # Three-condenser microscopes ignore intensity in some illumination modes without an error
+        try:
+            mode = f" in {optics.illumination_mode} illumination"
+        except ApplicationServerException:
+            mode = ""
+        tango.Except.throw_exception(
+            "SettingIgnored",
+            f"The microscope ignored intensity {intensity} (reads {actual}){mode}; use set_beam_diameter instead.",
+            "_set_intensity()",
+        )
+
+    @command(dtype_in=float, doc_in="Beam diameter in meters, used in Parallel illumination; get_parameters reports it")
+    def set_beam_diameter(self, diameter_m: float) -> None:
+        """Set the illuminated beam diameter in meters."""
+        if not (math.isfinite(diameter_m) and diameter_m > 0):
+            raise ValueError(f"beam diameter must be a positive number of meters, got {diameter_m}")
+        self._microscope.optics.beam_diameter = float(diameter_m)
+
+    @command(dtype_in=str, doc_in=":param mode: Optical mode, 'TEM' or 'STEM'")
+    def set_optical_mode(self, mode: str) -> None:
+        """Switch the column between TEM and STEM mode"""
+        canonical = {"tem": "Tem", "stem": "Stem"}.get(mode.strip().lower())
+        if canonical is None:
+            raise ValueError(f"optical mode must be 'TEM' or 'STEM', got {mode!r}")
+        self._microscope.optics.optical_mode = canonical
 
     def _set_magnification(self, magnification: float) -> None:
         steps = self._microscope.optics.magnification

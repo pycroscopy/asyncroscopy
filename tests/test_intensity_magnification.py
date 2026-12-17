@@ -38,7 +38,7 @@ def optics_for_status(mode):
         blanker=types.SimpleNamespace(is_beam_blanked=False), scan_rotation=0.0, scan_field_of_view=1e-7,
         aperture_mechanisms=types.SimpleNamespace(get_available=lambda: []),
         deflectors=types.SimpleNamespace(get_available_deflectors=lambda: []),
-        intensity=1.0, magnification=Steps([8300, 46000, 190000]),
+        intensity=1.0, magnification=Steps([8300, 46000, 190000]), beam_diameter=4e-6,
     )
 
 
@@ -52,6 +52,7 @@ def test_autoscript_setters_and_tem_status_preserve_detector_settings():
 
     microscope._set_intensity(0.4)
     microscope._set_magnification(50000)
+    AutoScriptMicroscope.set_beam_diameter(microscope, 3e-6)
     status = json.loads(ElectronMicroscope.get_parameters(microscope))
 
     assert optics.intensity == pytest.approx(0.4)
@@ -59,6 +60,7 @@ def test_autoscript_setters_and_tem_status_preserve_detector_settings():
     assert status["intensity"] == pytest.approx(0.4)
     assert status["magnification"] == 46000
     assert status["magnification_steps"] == [8300, 46000, 190000]
+    assert status["beam_diameter"] == pytest.approx(3e-6)
     assert status["illumination_mode"] == "Parallel"
     assert status["scan"] == {
         "imsize": 128, "dwell_time": 2e-6, "supported_imsizes": [128, 256, 512, 1024, 2048, 4096],
@@ -66,6 +68,14 @@ def test_autoscript_setters_and_tem_status_preserve_detector_settings():
     assert status["camera"] == {
         "imsize": 512, "exposure_time": 0.2, "supported_imsizes": {"Full": [1024, 4096], "Half": [2048]},
     }
+
+
+def test_autoscript_switches_optical_mode():
+    optics = types.SimpleNamespace(optical_mode="Tem")
+    AutoScriptMicroscope.set_optical_mode(driver(optics), "stem")
+    assert optics.optical_mode == "Stem"
+    with pytest.raises(ValueError, match="'TEM' or 'STEM'"):
+        AutoScriptMicroscope.set_optical_mode(driver(optics), "diffraction")
 
 
 def test_autoscript_no_magnification_steps():
