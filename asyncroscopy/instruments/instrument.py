@@ -35,6 +35,7 @@ class Instrument(tango.server.Device, metaclass=CombinedMeta):
         label="Instrument Type",
         dtype=str,
         access=tango.AttrWriteType.READ,
+        fget=lambda self: self.read_instrument_type(),
         doc="Instrument modality, for example 'STEM', 'SPM', 'TEM', or 'OPTIC'.",
     )
 

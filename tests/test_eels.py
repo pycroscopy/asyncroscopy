@@ -1,5 +1,6 @@
 import threading
 from pathlib import Path
+from types import SimpleNamespace
 
 import h5py
 import numpy as np
@@ -7,6 +8,8 @@ import pytest
 
 from asyncroscopy.instruments.electron_microscope.detectors.eels import EELSBase
 from asyncroscopy.instruments.electron_microscope.detectors.eels_gatan import EELS
+from asyncroscopy.data.data_writer import SPECTRUM_KEY
+from asyncroscopy.mcp.mcp_server import MCPServer
 
 
 class FakeDataServer:
@@ -118,6 +121,7 @@ def test_gatan_eels_inherits_hardware_independent_tango_api():
     assert "acquire_eels_spectrum" in EELS.TangoClassClass.cmd_list
     assert "get_eels_spectrum" not in EELS.TangoClassClass.cmd_list
     assert "offset" in EELS.TangoClassClass.attr_list
+    assert EELS.TangoClassClass.cmd_list["acquire_eels_spectrum"][1][1] == SPECTRUM_KEY
 
 
 def test_gatan_eels_forwards_hardware_settings():
@@ -139,7 +143,7 @@ def test_gatan_eels_forwards_hardware_settings():
     assert device._get_available_apertures() == "0: 2.5 mm, 1: 5 mm"
 
 
-def test_gatan_eels_acquires_saves_and_registers_spectrum(tmp_path):
+def test_gatan_eels_acquires_saves_and_registers_spectrum(tmp_path, monkeypatch):
     device, proxy = make_gatan_eels()
     data_server = FakeDataServer(tmp_path)
     device._data_proxy = data_server
@@ -164,3 +168,21 @@ def test_gatan_eels_acquires_saves_and_registers_spectrum(tmp_path):
         assert spectrum.attrs["dispersion_units"] == "eV/channel"
         assert spectrum.attrs["exposure_time"] == pytest.approx(0.05)
         assert spectrum.attrs["number_of_frames"] == 3
+        assert MCPServer._energy_calibration(dict(spectrum.attrs)) == (-5.0, 0.25)
+
+        server = MCPServer.__new__(MCPServer)
+        server.verbose = False
+        leaf = SimpleNamespace(read=lambda: spectrum[()], metadata=dict(spectrum.attrs))
+        monkeypatch.setattr(server, "_resolve_tiled_node", lambda key: {"spectrum": leaf})
+        from matplotlib.axes import Axes
+        original_plot = Axes.plot
+        positions = []
+
+        def plot(axes, x, y, *args, **kwargs):
+            positions.append(np.asarray(x).copy())
+            return original_plot(axes, x, y, *args, **kwargs)
+
+        monkeypatch.setattr(Axes, "plot", plot)
+        preview, error = server._fetch_spectrum_preview(key)
+        assert preview is not None and error is None
+        np.testing.assert_allclose(positions[0], [-5.0, -4.75, -4.5])

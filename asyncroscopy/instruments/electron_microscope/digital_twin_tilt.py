@@ -847,6 +847,8 @@ class DigitalTwinTilt(DigitalTwin):
         return json.dumps(
             {
                 "sample": "bulk silicon FIB lamella",
+                "intensity": float(self._intensity),
+                "magnification": float(self._magnification),
                 "stage_command": self._stage_command.tolist(),
                 "stage_actual": self._stage_position.tolist(),
                 "rotation_center_nm": [

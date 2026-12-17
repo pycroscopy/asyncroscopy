@@ -281,12 +281,33 @@ class MCPServer:
         return None
 
     @staticmethod
-    def _spectrum_to_png_bytes(values: np.ndarray, labels: list[str] | None = None) -> bytes:
+    def _energy_calibration(metadata: dict[str, Any]) -> tuple[float, float] | None:
+        """Read an energy axis only when its units and calibration are available."""
+        if (metadata.get("energy_units") != "eV"
+                or metadata.get("dispersion_units") != "eV/channel"):
+            return None
+        offset = metadata.get("start_energy", metadata.get("offset"))
+        dispersion = metadata.get("dispersion")
+        if isinstance(offset, (bool, np.bool_)) or isinstance(dispersion, (bool, np.bool_)):
+            return None
+        try:
+            offset, dispersion = float(offset), float(dispersion)
+        except (TypeError, ValueError, OverflowError):
+            return None
+        if not np.isfinite(offset) or not np.isfinite(dispersion) or dispersion <= 0:
+            return None
+        return offset, dispersion
+
+    @staticmethod
+    def _spectrum_to_png_bytes(
+        values: np.ndarray, labels: list[str] | None = None,
+        calibration: tuple[float, float] | None = None,
+    ) -> bytes:
         """Render a 1D spectrum as a PNG plot.
 
         With one label per value (the digital twin's per-element composition
         spectra) this draws a labeled bar chart; otherwise a line plot against
-        channel index, which is the only axis honestly known without calibration.
+        calibrated energy or channel index when calibration is unavailable.
         """
         counts = np.asarray(values, dtype=np.float64)
         figure, axes = plt.subplots(figsize=(6.0, 3.5), dpi=120)
@@ -299,8 +320,16 @@ class MCPServer:
                 axes.set_xlabel("element")
                 axes.set_ylabel("relative intensity")
             else:
-                axes.plot(np.arange(counts.size), counts, linewidth=1.0)
-                axes.set_xlabel("channel")
+                positions = np.arange(counts.size)
+                if calibration is not None:
+                    with np.errstate(over="ignore", invalid="ignore"):
+                        energy = calibration[0] + positions * calibration[1]
+                    if np.all(np.isfinite(energy)):
+                        positions = energy
+                    else:
+                        calibration = None
+                axes.plot(positions, counts, linewidth=1.0)
+                axes.set_xlabel("energy (eV)" if calibration is not None else "channel")
                 axes.set_ylabel("counts")
             figure.tight_layout()
             buffer = io.BytesIO()
@@ -336,7 +365,7 @@ class MCPServer:
                 if found is not None:
                     array, metadata = found
                     labels = self._element_labels(metadata)
-                    png = self._spectrum_to_png_bytes(array, labels)
+                    png = self._spectrum_to_png_bytes(array, labels, self._energy_calibration(metadata))
                     return MCPImage(data=png, format="png"), None
             dims = " or ".join({"image": "2D", "spectrum": "1D"}[k] for k in kinds)
             return None, f"no {dims} dataset was found under key {key!r} in Tiled"

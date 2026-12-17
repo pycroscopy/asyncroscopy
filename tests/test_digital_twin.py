@@ -22,6 +22,17 @@ class TestDigitalTwin:
     def test_manufacturer_is_digital_twin(self, twin_proxy: tango.DeviceProxy):
         assert twin_proxy.manufacturer == "UTKTeam"
 
+    @pytest.mark.parametrize("proxy_fixture", ["twin_proxy", "particles_twin_proxy", "tilt_twin_proxy"])
+    def test_inherited_instrument_type(self, request, proxy_fixture):
+        proxy = request.getfixturevalue(proxy_fixture)
+        assert proxy.read_attribute("instrument_type").value == "TEM"
+
+    def test_instrument_type_dispatches_to_override(self, twin_proxy, monkeypatch):
+        from asyncroscopy.instruments.electron_microscope.digital_twin import DigitalTwin
+
+        monkeypatch.setattr(DigitalTwin, "read_instrument_type", lambda self: "CUSTOM")
+        assert twin_proxy.read_attribute("instrument_type").value == "CUSTOM"
+
     def test_defocus_commands_round_trip(self, twin_proxy: tango.DeviceProxy):
         twin_proxy.set_defocus(8e-9)
 

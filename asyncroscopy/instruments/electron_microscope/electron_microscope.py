@@ -11,11 +11,12 @@ implementation, typically a DATA/Tiled unique id.
 """
 
 import json
+import math
 from abc import abstractmethod
 from typing import Optional
 
 import tango
-from tango import AttrWriteType, DevEncoded, DevFloat, DevString, DevState, DevVarFloatArray, DevVarStringArray
+from tango import AttrWriteType, DevDouble, DevEncoded, DevFloat, DevString, DevState, DevVarFloatArray, DevVarStringArray
 from tango.server import attribute, command, device_property
 
 from asyncroscopy.data.data_writer import IMAGE_KEY, SPECTRUM_KEY
@@ -259,6 +260,20 @@ class ElectronMicroscope(Instrument):
         """Set the beam tilt to [x_tilt, y_tilt] in radian."""
         self._set_beam_tilt(tilt)
 
+    @command(dtype_in=DevDouble, doc_in="Illumination (C2) intensity, from 0 to 1; get_parameters reports it")
+    def set_intensity(self, intensity: float) -> None:
+        """Set the illumination (C2) intensity. Values outside 0 to 1 are refused"""
+        if not 0.0 <= intensity <= 1.0:
+            raise ValueError(f"intensity must be from 0 to 1, got {intensity}")
+        self._set_intensity(intensity)
+
+    @command(dtype_in=DevDouble, doc_in="Nominal magnification, for example 46000x")
+    def set_magnification(self, magnification: float) -> None:
+        """Set the magnification to the available step nearest the nominal value given."""
+        if not (math.isfinite(magnification) and magnification > 0):
+            raise ValueError(f"magnification must be a positive number, got {magnification}")
+        self._set_magnification(magnification)
+
     @command(dtype_out=DevVarFloatArray)
     def get_diffraction_shift(self):
         """Get the current  diffraction shift as [alpha, beta] in radian."""
@@ -315,10 +330,12 @@ class ElectronMicroscope(Instrument):
         """Move the stage to [x, y, z, alpha, beta], with x/y/z in meters and tilts in degrees."""
         self._move_stage(position)
 
-    @command()
+    @command(dtype_out=DevString, doc_out="JSON autofocus results, or null if the backend provides none. "
+             "AutoScript STEM reports coarse defocus and astigmatism in meters and OptiStem quality; "
+             "TEM reports objective astigmatism in meters, orientation in radians, fit error and reliability.")
     def auto_focus(self):
-        """Run the microscope's autofocus routine."""
-        self._auto_focus()
+        """Run the microscope's autofocus routine and return its results as JSON."""
+        return json.dumps(self._auto_focus())
 
     
     @abstractmethod
@@ -351,6 +368,12 @@ class ElectronMicroscope(Instrument):
             'This microscope does not support camera image acquisition.',
             '_acquire_camera_image()',
         )
+
+    def _set_intensity(self, intensity: float) -> None:
+        tango.Except.throw_exception('UnsupportedCommand', 'This microscope does not support setting the intensity.', '_set_intensity()')
+
+    def _set_magnification(self, magnification: float) -> None:
+        tango.Except.throw_exception('UnsupportedCommand', 'This microscope does not support setting the magnification.', '_set_magnification()')
 
     def _acquire_scanned_data_advanced(self, imsize: int, dwell_time: float, detector: str, scan_region: list[float]) -> str:
         """Vendor-specific advanced 4D scanned data acquisition trigger."""

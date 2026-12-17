@@ -954,6 +954,102 @@ class TestMCPSpectrumPreview:
         assert MCPServer._element_labels({"elements": [1, 2]}) is None
         assert MCPServer._element_labels({}) is None
 
+    @pytest.mark.parametrize("context", [
+        {"acquisition_type": "spectrum", "detector": "eds"},
+        {"acquisition_type": "spectrum", "detector": "eels"},
+        {"acquisition_type": "other", "detector": "camera"},
+        {},
+    ])
+    def test_standard_energy_calibration_is_generic(self, context):
+        metadata = {
+            **context, "offset": -5.0, "dispersion": 0.25,
+            "energy_units": "eV", "dispersion_units": "eV/channel",
+        }
+        assert MCPServer._energy_calibration(metadata) == (-5.0, 0.25)
+
+    @pytest.mark.parametrize("missing", ["offset", "dispersion", "energy_units", "dispersion_units"])
+    def test_missing_calibration_fields_are_rejected(self, missing):
+        metadata = {"offset": 1, "dispersion": 2, "energy_units": "eV", "dispersion_units": "eV/channel"}
+        del metadata[missing]
+        assert MCPServer._energy_calibration(metadata) is None
+
+    @pytest.mark.parametrize("overrides", [
+        {"energy_units": "keV"},
+        {"dispersion_units": "keV/channel"},
+        {"offset": float("nan")},
+        {"dispersion": float("inf")},
+        {"dispersion": 0},
+        {"dispersion": -1},
+        {"offset": True},
+    ])
+    def test_invalid_calibration_is_rejected(self, overrides):
+        metadata = {"offset": 1, "dispersion": 2, "energy_units": "eV", "dispersion_units": "eV/channel"}
+        metadata.update(overrides)
+        assert MCPServer._energy_calibration(metadata) is None
+
+    def test_plot_uses_energy_channels_and_element_labels(self, monkeypatch):
+        from matplotlib.axes import Axes
+
+        calls = []
+        original_plot, original_bar, original_xlabel = Axes.plot, Axes.bar, Axes.set_xlabel
+
+        def plot(axes, x, y, *args, **kwargs):
+            calls.append(("plot", np.asarray(x).copy()))
+            return original_plot(axes, x, y, *args, **kwargs)
+
+        def bar(axes, x, height, *args, **kwargs):
+            calls.append(("bar", np.asarray(x).copy()))
+            return original_bar(axes, x, height, *args, **kwargs)
+
+        def xlabel(axes, label, *args, **kwargs):
+            calls.append(("xlabel", label))
+            return original_xlabel(axes, label, *args, **kwargs)
+
+        monkeypatch.setattr(Axes, "plot", plot)
+        monkeypatch.setattr(Axes, "bar", bar)
+        monkeypatch.setattr(Axes, "set_xlabel", xlabel)
+        values = np.array([3, 2, 1])
+        MCPServer._spectrum_to_png_bytes(values, calibration=(-5, 0.25))
+        np.testing.assert_allclose(calls[0][1], [-5, -4.75, -4.5])
+        assert ("xlabel", "energy (eV)") in calls
+        calls.clear()
+        MCPServer._spectrum_to_png_bytes(values)
+        np.testing.assert_array_equal(calls[0][1], [0, 1, 2])
+        assert ("xlabel", "channel") in calls
+        calls.clear()
+        MCPServer._spectrum_to_png_bytes(values, calibration=(1e308, 1e308))
+        np.testing.assert_array_equal(calls[0][1], [0, 1, 2])
+        assert ("xlabel", "channel") in calls
+        calls.clear()
+        MCPServer._spectrum_to_png_bytes(values, ["Au", "Pt", "Fe"], (-5, 0.25))
+        assert calls[0][0] == "bar"
+        assert ("xlabel", "element") in calls
+
+    def test_preview_uses_written_autoscript_calibration(self, tmp_path, monkeypatch):
+        import h5py
+        from asyncroscopy.data.data_writer import save_acquisition_hdf5
+
+        path = tmp_path / "spectrum.h5"
+        attrs = {"offset": 20.0, "dispersion": 5.0, "energy_units": "eV", "dispersion_units": "eV/channel"}
+        save_acquisition_hdf5(path, [{"name": "spectrum", "source": np.arange(3), "attrs": attrs}])
+        with h5py.File(path, "r") as h5:
+            dset = h5["spectrum"]
+            leaf = SimpleNamespace(read=lambda: dset[()], metadata=dict(dset.attrs))
+            server = MCPServer.__new__(MCPServer)
+            server.verbose = False
+            monkeypatch.setattr(server, "_resolve_tiled_node", lambda key: {"spectrum": leaf})
+            original = server._spectrum_to_png_bytes
+            calls = []
+
+            def render(values, labels, calibration):
+                calls.append(calibration)
+                return original(values, labels, calibration)
+
+            monkeypatch.setattr(server, "_spectrum_to_png_bytes", render)
+            image, error = server._fetch_spectrum_preview(path.name)
+            assert error is None and image is not None
+            assert calls == [(20.0, 5.0)]
+
     def test_acquire_spectrum_result_gains_png_preview(self, monkeypatch) -> None:
         monkeypatch.setattr("asyncroscopy.mcp.mcp_server.Database", lambda host, port: None)
 

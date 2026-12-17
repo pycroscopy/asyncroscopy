@@ -11,6 +11,8 @@ import tango
 from tango import AttrWriteType, DevState, DevVarFloatArray
 from tango.server import Device, attribute, command, device_property
 
+from asyncroscopy.data.data_writer import SPECTRUM_KEY
+
 
 class EELSBase(Device):
     """Hardware-independent Tango API for an EELS detector."""
@@ -132,7 +134,7 @@ class EELSBase(Device):
         """Initialize spectroscopy mode and verify the EELS hardware."""
         return self._initialize_eels()
 
-    @command(dtype_out=str)
+    @command(dtype_out=str, doc_out=SPECTRUM_KEY)
     def acquire_eels_spectrum(self) -> str:
         """Acquire a spectrum and return its DATA/Tiled key or local path."""
         return self._acquire_eels_spectrum()

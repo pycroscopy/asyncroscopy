@@ -30,7 +30,7 @@ class TestSCANAttributes:
         scan_proxy.set_imsize(128)
         assert scan_proxy.imsize == 128
 
-    @pytest.mark.parametrize("value", [0, -1])
+    @pytest.mark.parametrize("value", [0, -1, -5])
     def test_rejects_invalid_imsize(self, scan_proxy, value):
         scan_proxy.imsize = 128
         with pytest.raises(tango.DevFailed):

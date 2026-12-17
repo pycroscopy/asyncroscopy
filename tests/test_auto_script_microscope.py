@@ -1,17 +1,26 @@
+import asyncio
 import json
 import types
 from pathlib import Path
+from unittest.mock import Mock
 
 import h5py
 import numpy as np
 import pytest
 import tango
 from autoscript_tem_microscope_client.enumerations import (
+    AccuracyLevel,
     CameraType,
+    DetectorType,
     EdsDetectorType,
     ExposureTimeType,
     FixedReadoutArea,
     RegionCoordinateSystem,
+)
+from autoscript_tem_microscope_client.structures import (
+    RunObjectiveAutoStigmatorResults,
+    RunOptiStemResults,
+    RunStemAutoFocusResults,
 )
 
 from asyncroscopy.instruments.electron_microscope.auto_script import AutoScriptMicroscope
@@ -399,7 +408,10 @@ class TestAutoScriptMicroscope:
         with h5py.File(result, "r") as h5:
             assert h5["spectrum"][()].tolist() == [1, 2, 3]
             assert h5["spectrum"].attrs["acquisition_type"] == "spectrum"
+            assert "offset" not in h5["spectrum"].attrs
+            assert "dispersion" not in h5["spectrum"].attrs
         assert eds.settings.eds_detector == EdsDetectorType.SUPER_X
+        assert eds.settings.dispersion == 5
         assert eds.settings.exposure_time == pytest.approx(0.25)
         assert eds.settings.exposure_time_type == ExposureTimeType.LIVE_TIME
 
@@ -423,3 +435,273 @@ class TestAutoScriptMicroscope:
 
         auto_script_proxy.Connect()
         assert auto_script_proxy.state() == tango.DevState.ON
+
+
+@pytest.mark.parametrize(("offset", "dispersion"), [(-12.5, 2.5), (125.0, 7.25)])
+def test_eds_spectrum_saves_vendor_calibration(tmp_path, offset, dispersion):
+    from autoscript_tem_microscope_client.structures import (
+        AdornedSpectrum, AdornedImageMetadata, AdornedImageMetadataBinaryResult,
+        AdornedImageMetadataAnalyticalDetector,
+    )
+    from autoscript_tem_toolkit._plot_utilities import get_spectrum_values
+
+    spectrum = AdornedSpectrum(
+        np.array([11, 22, 33], dtype=np.uint16),
+        AdornedImageMetadata(
+            binary_result=AdornedImageMetadataBinaryResult(detector="EDS2"),
+            analytical_detectors=[AdornedImageMetadataAnalyticalDetector(
+                detector_name="EDS2", offset_energy=offset, dispersion=dispersion,
+            )],
+        ),
+    )
+    energies, _ = get_spectrum_values(spectrum)
+    eds = Mock()
+    eds.acquire_spectrum.return_value = spectrum
+    device = types.SimpleNamespace(
+        _microscope=types.SimpleNamespace(analysis=types.SimpleNamespace(eds=eds)),
+        _detector_proxies={"data": FakeDataServer(tmp_path)},
+    )
+    result = AutoScriptMicroscope._acquire_spectrum(device, "eds", 0.25)
+
+    with h5py.File(result, "r") as h5:
+        dataset = h5["spectrum"]
+        np.testing.assert_array_equal(dataset[()], spectrum.data)
+        assert dataset.attrs["offset"] == pytest.approx(energies[0])
+        assert dataset.attrs["start_energy"] == pytest.approx(energies[0])
+        assert dataset.attrs["dispersion"] == pytest.approx(energies[1] - energies[0])
+        assert dataset.attrs["energy_units"] == "eV"
+        assert dataset.attrs["dispersion_units"] == "eV/channel"
+
+
+def test_eds_spectrum_uses_toolkit_axis_without_changing_counts(monkeypatch):
+    import autoscript_tem_toolkit._plot_utilities as toolkit
+
+    spectrum = types.SimpleNamespace(data=np.array([1, 2, 3]))
+    eds = Mock()
+    eds.acquire_spectrum.return_value = spectrum
+    device = types.SimpleNamespace(
+        _microscope=types.SimpleNamespace(analysis=types.SimpleNamespace(eds=eds)),
+        _detector_proxies={},
+    )
+    toolkit_call = Mock(return_value=(np.array([-3.0, -1.5, 0.0]), np.array([10, 20, 30])))
+    monkeypatch.setattr(toolkit, "get_spectrum_values", toolkit_call)
+    save = Mock(return_value="saved")
+    monkeypatch.setattr("asyncroscopy.instruments.electron_microscope.auto_script.save_acquisition", save)
+
+    assert AutoScriptMicroscope._acquire_spectrum(device, "eds", 0.25) == "saved"
+    toolkit_call.assert_called_once_with(spectrum)
+    assert save.call_args.args[4] is spectrum
+    assert save.call_args.kwargs["dataset_attrs"] == {
+        "offset": -3.0, "start_energy": -3.0, "dispersion": 1.5,
+        "energy_units": "eV", "dispersion_units": "eV/channel",
+    }
+
+
+@pytest.mark.parametrize("energies", [None, [], [3], [0, float("nan"), 2],
+                                       [0, float("inf"), 2], [1, 1, 1],
+                                       [3, 2, 1], [0, 1, 3], [0, 1]])
+def test_eds_spectrum_missing_or_invalid_calibration_does_not_prevent_save(monkeypatch, energies):
+    import autoscript_tem_toolkit._plot_utilities as toolkit
+
+    spectrum = types.SimpleNamespace(data=np.array([1, 2, 3]))
+    eds = Mock()
+    eds.acquire_spectrum.return_value = spectrum
+    device = types.SimpleNamespace(
+        _microscope=types.SimpleNamespace(analysis=types.SimpleNamespace(eds=eds)),
+        _detector_proxies={},
+    )
+    toolkit_call = (Mock(side_effect=ValueError("missing metadata")) if energies is None
+                    else Mock(return_value=(energies, spectrum.data)))
+    monkeypatch.setattr(toolkit, "get_spectrum_values", toolkit_call)
+    save = Mock(return_value="saved")
+    monkeypatch.setattr("asyncroscopy.instruments.electron_microscope.auto_script.save_acquisition", save)
+
+    assert AutoScriptMicroscope._acquire_spectrum(device, "eds", 0.25) == "saved"
+    toolkit_call.assert_called_once_with(spectrum)
+    assert save.call_args.args[4] is spectrum
+    assert save.call_args.kwargs["dataset_attrs"] is None
+
+
+@pytest.mark.parametrize("counts", [[], [17]])
+def test_eds_spectrum_with_fewer_than_two_channels_has_no_calibration(monkeypatch, counts):
+    import autoscript_tem_toolkit._plot_utilities as toolkit
+
+    spectrum = types.SimpleNamespace(data=np.array(counts))
+    eds = Mock()
+    eds.acquire_spectrum.return_value = spectrum
+    device = types.SimpleNamespace(
+        _microscope=types.SimpleNamespace(analysis=types.SimpleNamespace(eds=eds)),
+        _detector_proxies={},
+    )
+    monkeypatch.setattr(toolkit, "get_spectrum_values", lambda source: (np.arange(len(source.data)), source.data))
+    save = Mock(return_value="saved")
+    monkeypatch.setattr("asyncroscopy.instruments.electron_microscope.auto_script.save_acquisition", save)
+
+    assert AutoScriptMicroscope._acquire_spectrum(device, "eds", 0.25) == "saved"
+    assert save.call_args.args[4] is spectrum
+    assert save.call_args.kwargs["dataset_attrs"] is None
+
+
+def autofocus_device(mode):
+    auto = Mock()
+    auto.run_stem_auto_focus.return_value = RunStemAutoFocusResults(astigmatism=2e-9, defocus=-3e-9)
+    auto.run_opti_stem.return_value = RunOptiStemResults(quality="Poor")
+    auto.run_objective_auto_stigmator.return_value = RunObjectiveAutoStigmatorResults(
+        astigmatism=4e-9, astigmatism_orientation=0.2, astigmatism_fit_error=0.8, is_reliable=False
+    )
+    device = types.SimpleNamespace(_microscope=types.SimpleNamespace(
+        optics=types.SimpleNamespace(optical_mode=mode), auto_functions=auto
+    ))
+    return device, auto
+
+
+def test_stem_autofocus_orders_vendor_calls_and_returns_quality():
+    device, auto = autofocus_device("Stem")
+
+    result = AutoScriptMicroscope._auto_focus(device)
+
+    assert [call[0] for call in auto.method_calls] == ["run_stem_auto_focus", "run_opti_stem"]
+    coarse = auto.run_stem_auto_focus.call_args.args[0]
+    assert coarse.scanning_detector == DetectorType.HAADF
+    assert coarse.accuracy_level == AccuracyLevel.COARSE
+    assert coarse.reset_beam_blanker_afterwards is True
+    assert auto.run_opti_stem.call_args.args[0].method == "C1A1"
+    assert result == {
+        "mode": "Stem", "coarse": {"defocus": -3e-9, "astigmatism": 2e-9},
+        "opti_stem": {"quality": "Poor"},
+    }
+
+
+def test_tem_autofocus_returns_vendor_reliability():
+    device, auto = autofocus_device("Tem")
+
+    result = AutoScriptMicroscope._auto_focus(device)
+
+    assert [call[0] for call in auto.method_calls] == ["run_objective_auto_stigmator"]
+    assert auto.run_objective_auto_stigmator.call_args.args[0].camera_detector == CameraType.FLUCAM
+    assert result == {"mode": "Tem", "objective_auto_stigmator": {
+        "astigmatism": 4e-9, "astigmatism_orientation": 0.2,
+        "astigmatism_fit_error": 0.8, "is_reliable": False,
+    }}
+
+
+@pytest.mark.parametrize(("mode", "method"), [
+    ("Stem", "run_stem_auto_focus"),
+    ("Stem", "run_opti_stem"),
+    ("Tem", "run_objective_auto_stigmator"),
+])
+def test_autofocus_propagates_vendor_failure(mode, method):
+    device, auto = autofocus_device(mode)
+    error = RuntimeError("vendor autofocus failure")
+    getattr(auto, method).side_effect = error
+
+    with pytest.raises(RuntimeError) as exc:
+        AutoScriptMicroscope._auto_focus(device)
+    assert exc.value is error
+    if method == "run_stem_auto_focus":
+        auto.run_opti_stem.assert_not_called()
+
+
+def test_autofocus_rejects_invalid_mode_and_disconnection():
+    device, auto = autofocus_device("Diffraction")
+    with pytest.raises(ValueError, match="Unsupported.*Diffraction"):
+        AutoScriptMicroscope._auto_focus(device)
+    assert not auto.method_calls
+    device._microscope = None
+    with pytest.raises(ConnectionError, match="not connected"):
+        AutoScriptMicroscope._auto_focus(device)
+
+
+@pytest.mark.parametrize(("method", "mode", "field"), [
+    ("_set_image_shift", "Stem", "beam_shift"),
+    ("_set_image_shift", "Tem", "image_shift"),
+    ("_set_beam_tilt", "Stem", "beam_tilt"),
+])
+def test_deflector_failure_is_logged_and_raised(method, mode, field):
+    error = RuntimeError(f"failed {field}")
+
+    class Deflectors:
+        def __setattr__(self, name, value):
+            assert name == field
+            raise error
+
+    log = Mock()
+    device = types.SimpleNamespace(
+        _microscope=types.SimpleNamespace(optics=types.SimpleNamespace(
+            optical_mode=mode, deflectors=Deflectors())), error_stream=log
+    )
+    with pytest.raises(RuntimeError) as exc:
+        getattr(AutoScriptMicroscope, method)(device, [1, 2])
+    assert exc.value is error
+    assert str(error) in log.call_args.args[0]
+
+
+def test_scanned_image_does_not_retry_vendor_task_error():
+    error = RuntimeError("another scan task is active")
+    acquisition = Mock()
+    acquisition.acquire_stem_images_advanced.side_effect = error
+    device = types.SimpleNamespace(_microscope=types.SimpleNamespace(acquisition=acquisition))
+    with pytest.raises(RuntimeError) as exc:
+        AutoScriptMicroscope._acquire_scanned_image(device, 128, 1e-6)
+    assert exc.value is error
+    acquisition.acquire_stem_images_advanced.assert_called_once()
+
+
+def test_autofocus_json_and_failures_over_tango_and_mcp(auto_script_proxy, monkeypatch):
+    from fastmcp import Client
+    from fastmcp.exceptions import ToolError
+    from asyncroscopy.mcp.mcp_server import MCPServer
+
+    fake, auto = autofocus_device("Stem")
+    original = AutoScriptMicroscope._auto_focus
+    monkeypatch.setattr(AutoScriptMicroscope, "_auto_focus", lambda self: original(fake))
+    assert json.loads(auto_script_proxy.auto_focus())["opti_stem"]["quality"] == "Poor"
+    acquisition = Mock()
+    acquisition.acquire_stem_images_advanced.side_effect = RuntimeError("another scan task is active")
+    scan_device = types.SimpleNamespace(_microscope=types.SimpleNamespace(acquisition=acquisition))
+    scan_original = AutoScriptMicroscope._acquire_scanned_image
+    monkeypatch.setattr(AutoScriptMicroscope, "_acquire_scanned_image",
+                        lambda self, *args: scan_original(scan_device, *args))
+    with pytest.raises(tango.DevFailed, match="another scan task is active"):
+        auto_script_proxy.acquire_scanned_image(["haadf"])
+    acquisition.acquire_stem_images_advanced.assert_called_once()
+
+    device_name = "asyncroscopy/autoscriptmicroscope/default"
+
+    class FakeDatabase:
+        def get_device_exported(self, pattern):
+            return types.SimpleNamespace(value_string=[device_name])
+
+        def get_device_name(self, server, device_class):
+            return [device_name]
+
+        def get_device_property_list(self, name, pattern):
+            return []
+
+    monkeypatch.setattr("asyncroscopy.mcp.mcp_server.Database", lambda host, port: FakeDatabase())
+    monkeypatch.setattr("asyncroscopy.mcp.mcp_server.DeviceProxy", lambda name: auto_script_proxy)
+    server = MCPServer("test", "localhost", 1234, blocked_functions={}, blocked_classes=[],
+                       data_device_address="", include_only_functions=["auto_focus", "acquire_scanned_image"], verbose=False)
+    server.setup(print_summary=False)
+
+    async def check():
+        async with Client(server.mcp) as client:
+            tools = {t.meta["asyncroscopy"]["command"]: t for t in await client.list_tools()
+                     if (t.meta or {}).get("asyncroscopy")}
+            tool = tools["auto_focus"]
+            result = await client.call_tool(tool.name, {})
+            assert json.loads(result.structured_content["result"])["opti_stem"]["quality"] == "Poor"
+            auto.run_stem_auto_focus.side_effect = RuntimeError("vendor autofocus failure")
+            with pytest.raises(ToolError, match="vendor autofocus failure"):
+                await client.call_tool(tool.name, {})
+            with pytest.raises(ToolError, match="another scan task is active"):
+                await client.call_tool(tools["acquire_scanned_image"].name, {"detector_list": ["haadf"]})
+
+    asyncio.run(check())
+    assert acquisition.acquire_stem_images_advanced.call_count == 2
+    with pytest.raises(tango.DevFailed, match="vendor autofocus failure"):
+        auto_script_proxy.auto_focus()
+
+
+def test_tilt_twin_autofocus_returns_json_null(tilt_twin_proxy):
+    assert json.loads(tilt_twin_proxy.auto_focus()) is None

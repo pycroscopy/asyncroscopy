@@ -3,6 +3,7 @@ import types
 
 import h5py
 import numpy as np
+import pytest
 
 import tifffile
 
@@ -100,3 +101,42 @@ def test_save_acquisition_tiff_writes_one_registered_file_per_detector(tmp_path)
         assert np.array_equal(tifffile.imread(path), images[index])
         with tifffile.TiffFile(path) as tif:
             assert json.loads(tif.pages[0].description) == attrs[index]
+
+
+@pytest.mark.parametrize("detector,offset,dispersion", [("eds", -12.5, 5.0), ("eels", -5.0, 0.25)])
+def test_spectrum_calibration_attrs_survive_hdf5(tmp_path, detector, offset, dispersion):
+    counts = np.array([1, 2, 3], dtype=np.uint16)
+    attrs = {
+        "offset": offset,
+        "dispersion": dispersion,
+        "energy_units": "eV",
+        "dispersion_units": "eV/channel",
+    }
+    path = save_acquisition(
+        object(), FakeDataServer(tmp_path), "spectrum", detector, counts,
+        dataset_name="spectrum", dataset_attrs=attrs,
+    )
+
+    with h5py.File(path, "r") as h5:
+        dataset = h5["spectrum"]
+        np.testing.assert_array_equal(dataset[()], counts)
+        assert dataset.attrs["detector"] == detector
+        for key, value in attrs.items():
+            assert dataset.attrs[key] == value
+
+
+def test_writer_does_not_derive_calibration_from_vendor_metadata(tmp_path):
+    metadata = types.SimpleNamespace(
+        binary_result=types.SimpleNamespace(detector="EDS"),
+        analytical_detectors=[types.SimpleNamespace(detector_name="EDS", offset_energy=42, dispersion=10)],
+        metadata_as_xml="<root><OffsetEnergy>42</OffsetEnergy><Dispersion>10</Dispersion></root>",
+    )
+    path = tmp_path / "spectrum.h5"
+    source = types.SimpleNamespace(data=np.arange(3), metadata=metadata)
+    save_acquisition_hdf5(path, [{"name": "spectrum", "source": source}])
+
+    with h5py.File(path, "r") as h5:
+        attrs = h5["spectrum"].attrs
+        assert attrs["OffsetEnergy"] == "42"
+        assert attrs["Dispersion"] == "10"
+        assert not {"offset", "dispersion", "energy_units", "dispersion_units"} & set(attrs)
