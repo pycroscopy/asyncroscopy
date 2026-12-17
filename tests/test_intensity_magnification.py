@@ -15,13 +15,18 @@ class Steps:
         self.value = self.available_values[-1] if self.available_values else None
 
 
-def driver(optics):
+def driver(optics, camera_sizes=()):
+    camera = types.SimpleNamespace(
+        get_supported_image_sizes=lambda: [types.SimpleNamespace(size=s, fixed_readout_area=a) for a, s in camera_sizes]
+    )
     microscope = AutoScriptMicroscope.__new__(AutoScriptMicroscope)
     microscope._microscope = types.SimpleNamespace(
         optics=optics,
         service=types.SimpleNamespace(system=types.SimpleNamespace(name="test")),
         vacuum=types.SimpleNamespace(state="Ready", column_valves=types.SimpleNamespace(state="Opened")),
+        detectors=types.SimpleNamespace(get_camera_detector=lambda name: camera),
     )
+    microscope._detector_proxies = {}
     return microscope
 
 
@@ -39,10 +44,10 @@ def optics_for_status(mode):
 
 def test_autoscript_setters_and_tem_status_preserve_detector_settings():
     optics = optics_for_status("Tem")
-    microscope = driver(optics)
+    microscope = driver(optics, camera_sizes=[("Full", 4096), ("Full", 1024), ("Half", 2048)])
     microscope._detector_proxies = {
         "scan": types.SimpleNamespace(imsize=128, dwell_time=2e-6),
-        "camera": types.SimpleNamespace(imsize=512, exposure_time=0.2),
+        "camera": types.SimpleNamespace(imsize=512, exposure_time=0.2, camera_detector="BM-Ceta"),
     }
 
     microscope._set_intensity(0.4)
@@ -53,9 +58,14 @@ def test_autoscript_setters_and_tem_status_preserve_detector_settings():
     assert optics.magnification.value is optics.magnification.available_values[1]
     assert status["intensity"] == pytest.approx(0.4)
     assert status["magnification"] == 46000
+    assert status["magnification_steps"] == [8300, 46000, 190000]
     assert status["illumination_mode"] == "Parallel"
-    assert status["scan"] == {"imsize": 128, "dwell_time": 2e-6}
-    assert status["camera"] == {"imsize": 512, "exposure_time": 0.2}
+    assert status["scan"] == {
+        "imsize": 128, "dwell_time": 2e-6, "supported_imsizes": [128, 256, 512, 1024, 2048, 4096],
+    }
+    assert status["camera"] == {
+        "imsize": 512, "exposure_time": 0.2, "supported_imsizes": {"Full": [1024, 4096], "Half": [2048]},
+    }
 
 
 def test_autoscript_no_magnification_steps():
@@ -88,7 +98,7 @@ def test_autoscript_stem_status_skips_tem_only_values_and_unavailable_illuminati
 
     status = json.loads(driver(StemOptics())._get_parameters())
     assert status["scan_field_of_view"] == 1e-7
-    assert not {"intensity", "magnification", "illumination_mode"} & status.keys()
+    assert not {"intensity", "magnification", "magnification_steps", "illumination_mode"} & status.keys()
 
 
 def test_twin_uses_configured_magnification_steps():

@@ -11,6 +11,8 @@ from tango.server import Device, attribute, command
 class SCAN(Device):
     """SCAN detector settings device."""
 
+    _OUTPUT_FORMATS = {".h5", ".tiff"}
+
     # ------------------------------------------------------------------
     # Attributes
     # ------------------------------------------------------------------
@@ -93,6 +95,8 @@ class SCAN(Device):
         return self._output_format
 
     def write_output_format(self, value: str) -> None:
+        if value not in self._OUTPUT_FORMATS:
+            raise ValueError(f"Unsupported output_format {value!r}; expected '.h5' or '.tiff'")
         self._output_format = value
 
     # ------------------------------------------------------------------
@@ -130,6 +134,10 @@ class SCAN(Device):
     @command(dtype_in=int, doc_in="Image width in pixels; must be positive.")
     def set_imsize(self, imsize: int) -> None:
         self.write_imsize(imsize)
+
+    @command(dtype_out=int, doc_out="Image width in pixels.")
+    def get_imsize(self) -> int:
+        return self.read_imsize()
 
 # ----------------------------------------------------------------------
 # Server entry point

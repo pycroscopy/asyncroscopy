@@ -159,6 +159,10 @@ class CAMERA(Device):
     def set_imsize(self, imsize: int) -> None:
         self.write_imsize(imsize)
 
+    @command(dtype_out=int, doc_out="Image width in pixels.")
+    def get_imsize(self) -> int:
+        return self.read_imsize()
+
     @command(dtype_in=float, doc_in="Exposure time in seconds (1e-7 to 10).")
     def set_exposure_time(self, exposure_time: float) -> None:
         self.write_exposure_time(exposure_time)

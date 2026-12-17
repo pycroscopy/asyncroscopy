@@ -29,6 +29,7 @@ def test_particle_twin_saves_haadf_with_world_metadata(
         assert image.attrs["sample_type"] == "oriented_particles"
         assert image.attrs["particle_count"] > 0
         assert json.loads(image.attrs["world_shape"]) == [48, 48, 24]
+        assert image.attrs["pixel_size_m"] == pytest.approx(particles_twin_proxy.get_fov() / 48)
 
 
 def test_particle_twin_stage_tilt_recooks_projection(

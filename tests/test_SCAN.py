@@ -29,6 +29,7 @@ class TestSCANAttributes:
     def test_set_imsize_command(self, scan_proxy):
         scan_proxy.set_imsize(128)
         assert scan_proxy.imsize == 128
+        assert scan_proxy.get_imsize() == 128
 
     @pytest.mark.parametrize("value", [0, -1, -5])
     def test_rejects_invalid_imsize(self, scan_proxy, value):

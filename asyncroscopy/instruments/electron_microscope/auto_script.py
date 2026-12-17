@@ -17,7 +17,6 @@ DATA/Tiled unique id for that saved acquisition.
 """
 
 import json
-import math
 import time
 from pathlib import Path
 
@@ -34,7 +33,7 @@ from asyncroscopy.data.data_writer import DEFAULT_ACQUISITION_DIR, save_acquisit
 # on a development machine without AutoScript installed.
 try:
     from autoscript_tem_microscope_client import TemMicroscopeClient
-    from autoscript_tem_microscope_client.enumerations import AccuracyLevel, CameraType, DetectorType, EdsDetectorType, OpticalMode
+    from autoscript_tem_microscope_client.enumerations import AccuracyLevel, CameraType, DetectorType, EdsDetectorType, ImageSize, OpticalMode
     from autoscript_tem_microscope_client.enumerations import RegionCoordinateSystem, ExposureTimeType
     from autoscript_core.common import ApplicationServerException
     from autoscript_tem_microscope_client.structures import Region, Rectangle
@@ -255,6 +254,18 @@ class AutoScriptMicroscope(ElectronMicroscope):
     # ------------------------------------------------------------------
     # Internal acquisition helpers
     # ------------------------------------------------------------------
+    @staticmethod
+    def _pixel_size_attrs(adorned, fallback=None) -> dict | None:
+        """Return ``{"pixel_size_m": ...}`` from AutoScript image metadata, else from ``fallback()``."""
+        try:
+            pixel_size_m = float(adorned.metadata.binary_result.pixel_size.x)
+        except (AttributeError, TypeError, ValueError):
+            try:
+                pixel_size_m = float(fallback())
+            except (AttributeError, TypeError, ValueError, ZeroDivisionError):
+                return None
+        return {"pixel_size_m": pixel_size_m}
+
     def _acquire_scanned_image(
         self,
         imsize: int,
@@ -266,13 +277,19 @@ class AutoScriptMicroscope(ElectronMicroscope):
         """
         Call AutoScript scanned image acquisition, save it, and return its DATA/Tiled key.
         """
+        if imsize not in ImageSize.get_all_items():
+            raise ValueError(f"imsize {imsize} is not an AutoScript preset; expected one of {ImageSize.get_all_items()}")
         detector_list = [d.upper() for d in detector_list]
         settings = StemAcquisitionSettings(dwell_time=dwell_time, detector_types=detector_list, size=imsize, region=Region(RegionCoordinateSystem.RELATIVE, Rectangle(*scan_region)))
         adorned = self._microscope.acquisition.acquire_stem_images_advanced(settings)
         if not isinstance(adorned, list):
             adorned = [adorned]
+        attrs = self._pixel_size_attrs(
+            adorned[0],
+            lambda: self._microscope.optics.scan_field_of_view * scan_region[2] / imsize,
+        )
         data_server = self._detector_proxies.get("data")
-        return save_acquisition(self, data_server, "stem_image", detector_list, adorned, output_format=output_format)
+        return save_acquisition(self, data_server, "stem_image", detector_list, adorned, dataset_attrs=attrs, output_format=output_format)
 
 
     def _acquire_camera_image(
@@ -309,6 +326,7 @@ class AutoScriptMicroscope(ElectronMicroscope):
             "camera_image",
             str(detector),
             adorned,
+            dataset_attrs=self._pixel_size_attrs(adorned),
             output_format=output_format,
         )
 
@@ -528,26 +546,6 @@ class AutoScriptMicroscope(ElectronMicroscope):
         screen_current = self._microscope.detectors.screen.measure_current() * 1e12
         return screen_current
 
-    def _get_stage(self):
-        """Get the current stage position as a list of floats [x, y, z, alpha, beta]."""
-        # set proxy attributes with current stage position
-        stage = self._detector_proxies["stage"]
-
-        # TODO: add beta value check
-        position = self._microscope.specimen.stage.position
-        position = np.array(position)
-
-        stage.x = float(position[1])
-        stage.y = float(position[0])
-        stage.z = float(position[2])
-        stage.alpha = float(math.degrees(position[3]))
-
-        if position[4] is not None:
-            return position
-        else:
-            return position[:4]
-        
-    
     def _get_parameters(self):
         status = {'system': self._microscope.service.system.name,
                 'vacuum': self._microscope.vacuum.state,
@@ -573,6 +571,21 @@ class AutoScriptMicroscope(ElectronMicroscope):
         else:  # AutoScript offers intensity and magnification in TEM mode only
             status['intensity'] = float(self._microscope.optics.intensity)
             status['magnification'] = float(self._microscope.optics.magnification.value.nominal)
+            status['magnification_steps'] = sorted(
+                float(step.nominal) for step in self._microscope.optics.magnification.available_values
+            )
+        status['scan'] = {'supported_imsizes': ImageSize.get_all_items()}
+        camera = self._detector_proxies.get('camera')
+        if camera is not None:
+            try:
+                sizes = self._microscope.detectors.get_camera_detector(camera.camera_detector).get_supported_image_sizes()
+            except ApplicationServerException:
+                pass # the configured camera is not available on this microscope
+            else:
+                supported = {}
+                for size in sorted(sizes, key=lambda size: size.size):
+                    supported.setdefault(size.fixed_readout_area, []).append(size.size)
+                status['camera'] = {'supported_imsizes': supported}
         for mechanism_type in self._microscope.optics.aperture_mechanisms.get_available():
             mechanism = self._microscope.optics.aperture_mechanisms.get_mechanism(mechanism_type)   
             if not mechanism.is_enabled:

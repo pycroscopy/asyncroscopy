@@ -311,6 +311,7 @@ class DigitalTwinParticles(DigitalTwin):
                 "particle_count": len(self._particle_lookup),
                 "world_shape": list(self._world_shape),
                 "voxel_size_angstrom": float(self._vox_size),
+                "pixel_size_m": float(self._fov) / size,
                 "stage_position": list(self._get_stage()),
             },
             output_format=output_format,

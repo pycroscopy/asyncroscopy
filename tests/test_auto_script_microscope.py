@@ -177,6 +177,34 @@ class TestAutoScriptMicroscope:
         assert settings.region.rectangle.width == pytest.approx(0.3)
         assert settings.region.rectangle.height == pytest.approx(0.4)
 
+    @pytest.mark.parametrize(
+        ("vendor_pixel_size", "expected"),
+        [(2e-9, 2e-9), (None, 1e-6 * 0.5 / 128)],
+    )
+    def test_scanned_image_writes_pixel_size(self, monkeypatch, tmp_path, vendor_pixel_size, expected) -> None:
+        monkeypatch.setattr(
+            "asyncroscopy.data.data_writer.acquisition_filename",
+            lambda device, acquisition_type, detector, data_server=None, extension="h5": tmp_path / "scan.h5",
+        )
+        pixel_size = types.SimpleNamespace(x=vendor_pixel_size, y=vendor_pixel_size)
+        image = types.SimpleNamespace(
+            data=np.zeros((2, 2), dtype=np.uint16),
+            metadata=types.SimpleNamespace(binary_result=types.SimpleNamespace(pixel_size=pixel_size)),
+        )
+        microscope = AutoScriptMicroscope.__new__(AutoScriptMicroscope)
+        microscope._microscope = types.SimpleNamespace(
+            acquisition=types.SimpleNamespace(acquire_stem_images_advanced=lambda settings: [image]),
+            optics=types.SimpleNamespace(scan_field_of_view=1e-6),
+        )
+        microscope._detector_proxies = {"data": FakeDataServer(tmp_path)}
+
+        saved_path = AutoScriptMicroscope._acquire_scanned_image(
+            microscope, imsize=128, dwell_time=1e-6, detector_list=["haadf"], scan_region=[0.0, 0.0, 0.5, 0.5],
+        )
+
+        with h5py.File(saved_path, "r") as h5:
+            assert h5["image/HAADF"].attrs["pixel_size_m"] == pytest.approx(expected)
+
     def test_scanned_data_advanced_settings_propagate_into_acquisition(
         self,
         auto_script_proxy: tango.DeviceProxy,
@@ -634,6 +662,14 @@ def test_deflector_failure_is_logged_and_raised(method, mode, field):
         getattr(AutoScriptMicroscope, method)(device, [1, 2])
     assert exc.value is error
     assert str(error) in log.call_args.args[0]
+
+
+def test_scanned_image_refuses_non_preset_size_before_scanning():
+    acquisition = Mock()
+    device = types.SimpleNamespace(_microscope=types.SimpleNamespace(acquisition=acquisition))
+    with pytest.raises(ValueError, match="not an AutoScript preset"):
+        AutoScriptMicroscope._acquire_scanned_image(device, 500, 1e-6)
+    acquisition.acquire_stem_images_advanced.assert_not_called()
 
 
 def test_scanned_image_does_not_retry_vendor_task_error():

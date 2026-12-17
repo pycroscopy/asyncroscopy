@@ -701,6 +701,7 @@ class DigitalTwin(ElectronMicroscope):
             "defocus_m": float(self._defocus),
             "intensity": float(self._intensity),
             "magnification": float(self._magnification),
+            "magnification_steps": sorted(float(step) for step in self.magnification_steps),
             "device_proxies": sorted(self._detector_proxies.keys()),
             "scan_detectors": ["haadf"],
             "spectrum_detectors": ["eds"],
