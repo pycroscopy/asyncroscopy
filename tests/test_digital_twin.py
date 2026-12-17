@@ -4,6 +4,7 @@ Tests for the DigitalTwin Tango device.
 
 import sys
 import os
+import json
 sys.path.insert(0, os.path.abspath(os.path.join(os.path.dirname(__file__), '..')))
 
 from pathlib import Path
@@ -21,14 +22,23 @@ class TestDigitalTwin:
     def test_manufacturer_is_digital_twin(self, twin_proxy: tango.DeviceProxy):
         assert twin_proxy.manufacturer == "UTKTeam"
 
+    @pytest.mark.parametrize("proxy_fixture", ["twin_proxy", "particles_twin_proxy", "tilt_twin_proxy"])
+    def test_inherited_instrument_type(self, request, proxy_fixture):
+        proxy = request.getfixturevalue(proxy_fixture)
+        assert proxy.read_attribute("instrument_type").value == "TEM"
+
+    def test_instrument_type_dispatches_to_override(self, twin_proxy, monkeypatch):
+        from asyncroscopy.instruments.electron_microscope.digital_twin import DigitalTwin
+
+        monkeypatch.setattr(DigitalTwin, "read_instrument_type", lambda self: "CUSTOM")
+        assert twin_proxy.read_attribute("instrument_type").value == "CUSTOM"
+
     def test_defocus_commands_round_trip(self, twin_proxy: tango.DeviceProxy):
         twin_proxy.set_defocus(8e-9)
 
         assert twin_proxy.get_defocus() == pytest.approx(8e-9)
 
     def test_get_parameters_returns_status_json(self, twin_proxy: tango.DeviceProxy):
-        import json
-
         parameters = json.loads(twin_proxy.get_parameters())
 
         assert parameters["manufacturer"] == "UTKTeam"
@@ -41,6 +51,84 @@ class TestDigitalTwin:
         assert "BM-Ceta" in parameters["camera_detectors"]
         assert "scan" in parameters["device_proxies"]
         assert "detectors" not in parameters, "device roles must not be published as detectors"
+
+    def test_get_parameters_includes_configured_settings(self, twin_proxy, scan_proxy, camera_proxy):
+        scan_proxy.set_imsize(64)
+        scan_proxy.set_dwell_time(2e-6)
+        camera_proxy.set_imsize(256)
+        camera_proxy.set_exposure_time(0.2)
+
+        parameters = json.loads(twin_proxy.get_parameters())
+        assert parameters["scan"] == {"imsize": 64, "dwell_time": pytest.approx(2e-6)}
+        assert parameters["camera"] == {"imsize": 256, "exposure_time": pytest.approx(0.2)}
+        assert "scan_imsize" not in parameters
+        assert "camera_imsize" not in parameters
+
+    def test_get_parameters_without_camera(self, particles_twin_proxy, scan_proxy):
+        parameters = json.loads(particles_twin_proxy.get_parameters())
+        assert parameters["scan"]["imsize"] == scan_proxy.imsize
+        assert "camera" not in parameters
+        assert "camera_detectors" in parameters  # Backend status remains intact.
+
+    def test_get_parameters_preserves_backend_fields(self, twin_proxy, scan_proxy, camera_proxy, monkeypatch):
+        from asyncroscopy.instruments.electron_microscope.digital_twin import DigitalTwin
+
+        monkeypatch.setattr(DigitalTwin, "_get_parameters", lambda self: json.dumps({
+            "scan": {"imsize": -1, "dwell_time": -1, "other": {"a": 1}},
+            "camera": {"imsize": -1, "exposure_time": -1, "other": [1, 2]},
+            "scan_imsize": "backend flat field", "other": 42,
+        }))
+        scan_proxy.set_imsize(128)
+        scan_proxy.set_dwell_time(3e-6)
+        camera_proxy.set_imsize(512)
+        camera_proxy.set_exposure_time(0.3)
+        parameters = json.loads(twin_proxy.get_parameters())
+        assert parameters["scan"] == {"imsize": 128, "dwell_time": pytest.approx(3e-6), "other": {"a": 1}}
+        assert parameters["camera"] == {"imsize": 512, "exposure_time": pytest.approx(0.3), "other": [1, 2]}
+        assert parameters["scan_imsize"] == "backend flat field"
+        assert parameters["other"] == 42
+
+        scan_proxy.set_imsize(256)
+        camera_proxy.set_exposure_time(0.4)
+        updated = json.loads(twin_proxy.get_parameters())
+        assert updated["scan"]["imsize"] == 256
+        assert updated["camera"]["exposure_time"] == pytest.approx(0.4)
+        assert updated["scan"]["other"] == {"a": 1}
+        assert updated["camera"]["other"] == [1, 2]
+
+    def test_get_parameters_preserves_unconfigured_camera_backend_data(
+        self, particles_twin_proxy, monkeypatch
+    ):
+        from asyncroscopy.instruments.electron_microscope.digital_twin_particles import DigitalTwinParticles
+
+        monkeypatch.setattr(DigitalTwinParticles, "_get_parameters", lambda self: json.dumps({
+            "camera": {"backend_setting": 42},
+        }))
+        parameters = json.loads(particles_twin_proxy.get_parameters())
+        assert parameters["camera"] == {"backend_setting": 42}
+        assert "scan" in parameters
+
+    def test_get_parameters_without_settings_devices(self):
+        from types import SimpleNamespace
+        from asyncroscopy.instruments.electron_microscope.electron_microscope import ElectronMicroscope
+
+        device = SimpleNamespace(_detector_proxies={}, _get_parameters=lambda: '{"backend": 1}')
+        assert json.loads(ElectronMicroscope.get_parameters(device)) == {"backend": 1}
+
+    @pytest.mark.parametrize(("command", "direction", "unit"), [
+        ("set_defocus", "in_type_desc", "meters"),
+        ("get_defocus", "out_type_desc", "meters"),
+        ("set_fov", "in_type_desc", "meters"),
+        ("get_fov", "out_type_desc", "meters"),
+        ("set_image_shift", "in_type_desc", "meters"),
+        ("get_image_shift", "out_type_desc", "meters"),
+        ("set_beam_tilt", "in_type_desc", "radians"),
+        ("get_beam_tilt", "out_type_desc", "radians"),
+        ("move_stage", "in_type_desc", "degrees"),
+        ("get_stage", "out_type_desc", "degrees"),
+    ])
+    def test_command_unit_metadata(self, twin_proxy, command, direction, unit):
+        assert unit in getattr(twin_proxy.command_query(command), direction)
 
     def test_get_image_returns_saved_hdf5(self, twin_proxy: tango.DeviceProxy, scan_proxy: tango.DeviceProxy):
         scan_proxy.imsize = 32

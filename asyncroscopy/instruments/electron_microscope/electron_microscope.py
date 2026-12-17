@@ -11,11 +11,12 @@ implementation, typically a DATA/Tiled unique id.
 """
 
 import json
+import math
 from abc import abstractmethod
 from typing import Optional
 
 import tango
-from tango import AttrWriteType, DevEncoded, DevFloat, DevString, DevState, DevVarFloatArray, DevVarStringArray
+from tango import AttrWriteType, DevDouble, DevEncoded, DevFloat, DevString, DevState, DevVarFloatArray, DevVarStringArray
 from tango.server import attribute, command, device_property
 
 from asyncroscopy.data.data_writer import IMAGE_KEY, SPECTRUM_KEY
@@ -186,12 +187,14 @@ class ElectronMicroscope(Instrument):
         meta = {'shape': list(img_data.shape), 'dtype': str(img_data.dtype)}
         return json.dumps(meta), img_data.tobytes()
 
-    @command(dtype_in=DevVarFloatArray, dtype_out=None)
+    @command(dtype_in=DevVarFloatArray, dtype_out=None,
+             doc_in="Beam position [x, y] as fractions of the scan area.")
     def place_beam(self, position) -> None:
         """Set resting beam position, [0:1]."""
         self._place_beam(position)
 
-    @command(dtype_in=DevVarFloatArray, dtype_out=None)
+    @command(dtype_in=DevVarFloatArray, dtype_out=None,
+             doc_in="Flattened [x, y, ...] beam positions as fractions of the scan area.")
     def place_beam_list(self, positions) -> None:
         """Place beam at multiple positions sequentially."""
         if len(positions) % 2 != 0:
@@ -217,45 +220,59 @@ class ElectronMicroscope(Instrument):
         """Unblank beam."""
         self._unblank_beam()
 
-    @command(dtype_in=DevFloat)
+    @command(dtype_in=DevFloat, doc_in="Defocus in meters.")
     def set_defocus(self, defocus):
         """Set the defocus in meters."""
         self._set_defocus(defocus)
 
-    @command(dtype_out=DevFloat)
+    @command(dtype_out=DevFloat, doc_out="Defocus in meters.")
     def get_defocus(self):
         """Read the defocus in meters."""
         return self._get_defocus()
 
-    @command(dtype_in=DevFloat)
+    @command(dtype_in=DevFloat, doc_in="Field of view in meters.")
     def set_fov(self, fov):
         """Set the field of view for the next acquisition, in meters."""
         self._set_fov(fov)
 
-    @command(dtype_out=DevFloat)
+    @command(dtype_out=DevFloat, doc_out="Field of view in meters.")
     def get_fov(self):
         """Read the field of view for the next acquisition, in meters."""
         return self._get_fov()
     
-    @command(dtype_in=DevVarFloatArray)
+    @command(dtype_in=DevVarFloatArray, doc_in="Image shift [x, y] in meters.")
     def set_image_shift(self, shift):
         """Set the image shift to [x_shift, y_shift] in meters."""
         self._set_image_shift(shift)
 
-    @command(dtype_out=DevVarFloatArray)
+    @command(dtype_out=DevVarFloatArray, doc_out="Image shift [x, y] in meters.")
     def get_image_shift(self):
-        """Get the image shiftas [x, y] in m."""
+        """Get the image shift as [x, y] in meters."""
         return self._get_image_shift()
     
-    @command(dtype_out=DevVarFloatArray)
+    @command(dtype_out=DevVarFloatArray, doc_out="Beam tilt [x, y] in radians.")
     def get_beam_tilt(self):
         """Get the current beam tilt as [alpha, beta] in radian."""
         return self._get_beam_tilt()
 
-    @command(dtype_in=DevVarFloatArray)
+    @command(dtype_in=DevVarFloatArray, doc_in="Beam tilt [x, y] in radians.")
     def set_beam_tilt(self, tilt):
         """Set the beam tilt to [x_tilt, y_tilt] in radian."""
         self._set_beam_tilt(tilt)
+
+    @command(dtype_in=DevDouble, doc_in="Illumination (C2) intensity, from 0 to 1; get_parameters reports it")
+    def set_intensity(self, intensity: float) -> None:
+        """Set the illumination (C2) intensity. Values outside 0 to 1 are refused"""
+        if not 0.0 <= intensity <= 1.0:
+            raise ValueError(f"intensity must be from 0 to 1, got {intensity}")
+        self._set_intensity(intensity)
+
+    @command(dtype_in=DevDouble, doc_in="Nominal magnification, for example 46000x")
+    def set_magnification(self, magnification: float) -> None:
+        """Set the magnification to the available step nearest the nominal value given."""
+        if not (math.isfinite(magnification) and magnification > 0):
+            raise ValueError(f"magnification must be a positive number, got {magnification}")
+        self._set_magnification(magnification)
 
     @command(dtype_out=DevVarFloatArray)
     def get_diffraction_shift(self):
@@ -267,10 +284,21 @@ class ElectronMicroscope(Instrument):
         """Set the diffraction shift to [x_shift, y_shift] in radian."""
         self._set_diffraction_shift(shift)
 
-    @command(dtype_out=DevString)
+    @command(dtype_out=DevString, doc_out="JSON backend status and configured scan/camera settings.")
     def get_parameters(self) -> str:
-        """ Get all status parameters"""
-        return self._get_parameters()
+        """Get backend status and available acquisition settings as JSON."""
+        parameters = json.loads(self._get_parameters())
+        scan = self._detector_proxies.get('scan')
+        if scan is not None:
+            parameters.setdefault('scan', {}).update(
+                imsize=scan.imsize, dwell_time=scan.dwell_time
+            )
+        camera = self._detector_proxies.get('camera')
+        if camera is not None:
+            parameters.setdefault('camera', {}).update(
+                imsize=camera.imsize, exposure_time=camera.exposure_time
+            )
+        return json.dumps(parameters)
 
     @command(dtype_in=DevString)
     def set_screen(self, position: str)->None:
@@ -292,20 +320,22 @@ class ElectronMicroscope(Instrument):
         """Get the screen current in pA."""
         return self._get_screen_current()
 
-    @command(dtype_out=DevVarFloatArray)
+    @command(dtype_out=DevVarFloatArray, doc_out="Stage [x, y, z, alpha, beta]: positions in meters, angles in degrees.")
     def get_stage(self):
         """Get the current stage position as [x, y, z, alpha, beta], with x/y/z in meters and tilts in degrees."""
         return self._get_stage()
    
-    @command(dtype_in=DevVarFloatArray)
+    @command(dtype_in=DevVarFloatArray, doc_in="Stage [x, y, z, alpha, beta]: positions in meters, angles in degrees.")
     def move_stage(self, position):
         """Move the stage to [x, y, z, alpha, beta], with x/y/z in meters and tilts in degrees."""
         self._move_stage(position)
 
-    @command()
+    @command(dtype_out=DevString, doc_out="JSON autofocus results, or null if the backend provides none. "
+             "AutoScript STEM reports coarse defocus and astigmatism in meters and OptiStem quality; "
+             "TEM reports objective astigmatism in meters, orientation in radians, fit error and reliability.")
     def auto_focus(self):
-        """Run the microscope's autofocus routine."""
-        self._auto_focus()
+        """Run the microscope's autofocus routine and return its results as JSON."""
+        return json.dumps(self._auto_focus())
 
     
     @abstractmethod
@@ -338,6 +368,12 @@ class ElectronMicroscope(Instrument):
             'This microscope does not support camera image acquisition.',
             '_acquire_camera_image()',
         )
+
+    def _set_intensity(self, intensity: float) -> None:
+        tango.Except.throw_exception('UnsupportedCommand', 'This microscope does not support setting the intensity.', '_set_intensity()')
+
+    def _set_magnification(self, magnification: float) -> None:
+        tango.Except.throw_exception('UnsupportedCommand', 'This microscope does not support setting the magnification.', '_set_magnification()')
 
     def _acquire_scanned_data_advanced(self, imsize: int, dwell_time: float, detector: str, scan_region: list[float]) -> str:
         """Vendor-specific advanced 4D scanned data acquisition trigger."""

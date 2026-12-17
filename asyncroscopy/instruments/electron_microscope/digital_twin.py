@@ -71,6 +71,11 @@ class DigitalTwin(ElectronMicroscope):
         default_value="",
         doc="Optional Tango device address for the DATA device, e.g. 'asyncroscopy/data/default'.",
     )
+    magnification_steps = device_property(
+        dtype=(float,),
+        default_value=[8300.0, 11000.0, 14000.0, 17500.0, 21500.0, 28500.0, 36000.0, 46000.0, 190000.0],
+        doc="Nominal magnification steps that the twin offers.",
+    )
 
     manufacturer = attribute(
         label="DigitalTwin",
@@ -100,6 +105,8 @@ class DigitalTwin(ElectronMicroscope):
         self._beam_pos_x = 0.5
         self._beam_pos_y = 0.5
         self._defocus = 0.0
+        self._intensity = 1.0
+        self._magnification = float(self.magnification_steps[-1])
         self._imsize = 512
         self._fov = 200e-10  # meters
         self._stage_position = np.zeros(5, dtype=np.float64)  # x, y, z, alpha, beta
@@ -627,6 +634,14 @@ class DigitalTwin(ElectronMicroscope):
         """Set the field of view in meters."""
         self._fov = float(fov)
 
+    def _set_intensity(self, intensity: float) -> None:
+        """Record the illumination intensity, from 0 to 1."""
+        self._intensity = float(intensity)
+
+    def _set_magnification(self, magnification: float) -> None:
+        """Record the nearest available magnification step."""
+        self._magnification = float(min(self.magnification_steps, key=lambda step: abs(step - magnification)))
+
     def _set_defocus(self, defocus) -> None:
         """Set defocus in meters."""
         self._defocus = float(defocus)
@@ -684,6 +699,8 @@ class DigitalTwin(ElectronMicroscope):
             "manufacturer": self._manufacturer,
             "stem_mode": bool(self._stem_mode),
             "defocus_m": float(self._defocus),
+            "intensity": float(self._intensity),
+            "magnification": float(self._magnification),
             "device_proxies": sorted(self._detector_proxies.keys()),
             "scan_detectors": ["haadf"],
             "spectrum_detectors": ["eds"],

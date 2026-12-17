@@ -143,7 +143,10 @@ def save_acquisition_hdf5(path: str | Path, datasets: list[dict], file_attrs: di
                     if elem.text and elem.text.strip():
                         key = elem.tag
                         if key in dset.attrs:
-                            key = f"{key}_{len(dset.attrs)}"
+                            index = len(dset.attrs)
+                            while f"{key}_{index}" in dset.attrs:
+                                index += 1
+                            key = f"{key}_{index}"
                         dset.attrs[key] = elem.text.strip()
             elif isinstance(metadata, dict):
                 for key, value in metadata.items():

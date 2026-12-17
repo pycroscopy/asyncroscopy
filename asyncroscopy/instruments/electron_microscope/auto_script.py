@@ -33,16 +33,19 @@ from asyncroscopy.data.data_writer import DEFAULT_ACQUISITION_DIR, save_acquisit
 # Wrapped in try/except so the device can still be imported and tested
 # on a development machine without AutoScript installed.
 try:
-    import autoscript_tem_microscope_client
     from autoscript_tem_microscope_client import TemMicroscopeClient
-    from autoscript_tem_microscope_client.enumerations import EdsDetectorType
+    from autoscript_tem_microscope_client.enumerations import AccuracyLevel, CameraType, DetectorType, EdsDetectorType, OpticalMode
     from autoscript_tem_microscope_client.enumerations import RegionCoordinateSystem, ExposureTimeType
+    from autoscript_core.common import ApplicationServerException
     from autoscript_tem_microscope_client.structures import Region, Rectangle
-    from autoscript_tem_microscope_client.structures import StemAcquisitionSettings, EdsAcquisitionSettings, RunOptiStemSettings, CameraAcquisitionSettings
+    from autoscript_tem_microscope_client.structures import StemAcquisitionSettings, EdsAcquisitionSettings, RunOptiStemSettings, RunStemAutoFocusSettings, RunObjectiveAutoStigmatorSettings, CameraAcquisitionSettings
 
     _AUTOSCRIPT_AVAILABLE = True
 except ImportError:
     _AUTOSCRIPT_AVAILABLE = False
+
+    class ApplicationServerException(Exception):
+        """Stands in for AutoScript's server error when AutoScript is not installed."""
 
 AUTOSCRIPT_STEM_OUTPUT_DIRECTORY = Path(r"Y:\AutoScript TEM")
 
@@ -377,8 +380,32 @@ class AutoScriptMicroscope(ElectronMicroscope):
         settings.exposure_time = exposure_time
         settings.exposure_time_type = ExposureTimeType.LIVE_TIME
         spectrum = self._microscope.analysis.eds.acquire_spectrum(settings)
+        attrs = None
+        try:
+            from autoscript_tem_toolkit._plot_utilities import get_spectrum_values
+
+            energies, _ = get_spectrum_values(spectrum)
+            energies = np.asarray(energies, dtype=float)
+            if energies.ndim == 1 and len(energies) == len(spectrum.data) and len(energies) >= 2:
+                steps = np.diff(energies)
+                if (np.all(np.isfinite(energies)) and np.all(np.isfinite(steps))
+                        and steps[0] > 0 and np.allclose(steps, steps[0], rtol=1e-7, atol=0)):
+                    offset, dispersion = float(energies[0]), float(steps[0])
+                    attrs = {
+                        "offset": offset,
+                        "start_energy": offset,
+                        "dispersion": dispersion,
+                        "energy_units": "eV",
+                        "dispersion_units": "eV/channel",
+                    }
+        except Exception:
+            # Calibration is optional; preserve the acquired spectrum if the toolkit cannot read it.
+            pass
         data_server = self._detector_proxies.get("data")
-        return save_acquisition(self, data_server, "spectrum", detector_name, spectrum, dataset_name="spectrum")
+        return save_acquisition(
+            self, data_server, "spectrum", detector_name, spectrum,
+            dataset_name="spectrum", dataset_attrs=attrs,
+        )
 
     def _place_beam(self, position) -> None:
         """
@@ -528,7 +555,6 @@ class AutoScriptMicroscope(ElectronMicroscope):
                 'is_accelerator_on': self._microscope.optics.is_accelerator_on,
                 'acceleration_voltage': self._microscope.optics.acceleration_voltage.value,
                 'optical_mode': self._microscope.optics.optical_mode,
-                'illumination_mode': self._microscope.optics.illumination_mode,
                 'objective_lens_mode': self._microscope.optics.objective_lens_mode,
                 'projector_mode': self._microscope.optics.projector_mode,
                 #'convergence_angle': self._microscope.optics.convergence_angle,
@@ -537,9 +563,16 @@ class AutoScriptMicroscope(ElectronMicroscope):
                 'beam_blanker': self._microscope.optics.blanker.is_beam_blanked,
                 'is_eftem_on': self._microscope.optics.is_eftem_on,
                 }
+        try:
+            status['illumination_mode'] = self._microscope.optics.illumination_mode
+        except ApplicationServerException:
+            pass  # AutoScript offers it only on microscopes with three condenser lenses
         if self._microscope.optics.optical_mode == 'Stem':
             status['scan_rotation'] = self._microscope.optics.scan_rotation
             status['scan_field_of_view'] = self._microscope.optics.scan_field_of_view
+        else:  # AutoScript offers intensity and magnification in TEM mode only
+            status['intensity'] = float(self._microscope.optics.intensity)
+            status['magnification'] = float(self._microscope.optics.magnification.value.nominal)
         for mechanism_type in self._microscope.optics.aperture_mechanisms.get_available():
             mechanism = self._microscope.optics.aperture_mechanisms.get_mechanism(mechanism_type)   
             if not mechanism.is_enabled:
@@ -566,13 +599,37 @@ class AutoScriptMicroscope(ElectronMicroscope):
         stage_proxy.position = position  # expects [x, y, z, alpha, beta] in meters and degrees
 
     def _auto_focus(self):
-        """Perform autofocus routine C1A1"""
-        if self._microscope.optics.optical_mode == 'Stem':
-            settings = RunOptiStemSettings(method="C1A1")
-            self._microscope.auto_functions.run_opti_stem(settings)
-        else:
-            settings = autoscript_tem_microscope_client.structuresRunObjectiveAutoStigmatorSettings(camera_detector="Flucam")
-            self.microscope.auto_functions.run_objective_auto_stigmator(settings)
+        """Run the mode-specific AutoScript focus and return its measured results."""
+        if self._microscope is None:
+            raise ConnectionError("AutoScript microscope is not connected")
+        mode = self._microscope.optics.optical_mode
+        auto = self._microscope.auto_functions
+        if mode == OpticalMode.STEM:
+            coarse = auto.run_stem_auto_focus(RunStemAutoFocusSettings(
+                scanning_detector=DetectorType.HAADF,
+                accuracy_level=AccuracyLevel.COARSE,
+                reset_beam_blanker_afterwards=True,
+            ))
+            fine = auto.run_opti_stem(RunOptiStemSettings(method="C1A1"))
+            return {
+                "mode": mode,
+                "coarse": {"defocus": coarse.defocus, "astigmatism": coarse.astigmatism},
+                "opti_stem": {"quality": fine.quality},
+            }
+        if mode == OpticalMode.TEM:
+            result = auto.run_objective_auto_stigmator(
+                RunObjectiveAutoStigmatorSettings(camera_detector=CameraType.FLUCAM)
+            )
+            return {
+                "mode": mode,
+                "objective_auto_stigmator": {
+                    "astigmatism": result.astigmatism,
+                    "astigmatism_orientation": result.astigmatism_orientation,
+                    "astigmatism_fit_error": result.astigmatism_fit_error,
+                    "is_reliable": result.is_reliable,
+                },
+            }
+        raise ValueError(f"Unsupported AutoScript optical mode for autofocus: {mode!r}")
 
     def _set_image_shift(self, shift):
         """Apply image shift in meters."""
@@ -585,6 +642,7 @@ class AutoScriptMicroscope(ElectronMicroscope):
                 self._microscope.optics.deflectors.image_shift = (x_shift, y_shift)
         except Exception as e:
             self.error_stream(f"Failed to set image shift: {e}")
+            raise
 
     def _set_diffraction_shift(self, shift):
         """Apply image shift in meters."""
@@ -623,6 +681,22 @@ class AutoScriptMicroscope(ElectronMicroscope):
             self._microscope.optics.deflectors.beam_tilt = (x_tilt, y_tilt)
         except Exception as e:
             self.error_stream(f"Failed to set beam tilt: {e}")
+            raise
+
+    def _set_intensity(self, intensity: float) -> None:
+        self._microscope.optics.intensity = float(intensity)
+
+    def _set_magnification(self, magnification: float) -> None:
+        steps = self._microscope.optics.magnification
+        steps.value = nearest_step(steps, magnification, "magnification")
+
+
+def nearest_step(steps, wanted: float, what: str):
+    """The available AutoScript step whose nominal value is nearest the one wanted."""
+    available = list(steps.available_values)
+    if not available:
+        raise ValueError(f"no {what} steps are available in the current optical mode")
+    return min(available, key=lambda step: abs(step.nominal - wanted))
     
 # ----------------------------------------------------------------------
 # Server entry point

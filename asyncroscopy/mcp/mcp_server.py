@@ -9,6 +9,7 @@ import json
 import socket
 import traceback
 from typing import Annotated, Any, Callable
+from urllib.parse import urlsplit
 
 import matplotlib
 
@@ -83,6 +84,20 @@ class MCPServer:
         self.include_only_functions = list(include_only_functions) if include_only_functions else []
         self.verbose = verbose
         self.tools: dict[str, dict[str, Callable]] = {}
+        self._device_metadata: dict[str, dict[str, Any]] = {}
+
+    @staticmethod
+    def _normalize_device_name(address: object) -> str:
+        """Extract a lowercase Tango device name from a name or full address"""
+        if not isinstance(address, str):
+            return ""
+        address = address.strip()
+        if address.lower().startswith("tango://"):
+            try:
+                address = urlsplit(address).path
+            except ValueError:
+                return ""
+        return address.strip("/").lower()
 
     def _is_blocked_class(self, class_name: str) -> bool:
         """Return True when a Tango class should be filtered out."""
@@ -96,7 +111,7 @@ class MCPServer:
     @staticmethod
     def _is_admin_device(device_name: str) -> bool:
         """Return True for Tango admin (dserver) devices."""
-        return device_name.lower().startswith("dserver/")
+        return MCPServer._normalize_device_name(device_name).startswith("dserver/")
 
     @tool()
     def list_devices(self) -> list[str]:
@@ -266,12 +281,33 @@ class MCPServer:
         return None
 
     @staticmethod
-    def _spectrum_to_png_bytes(values: np.ndarray, labels: list[str] | None = None) -> bytes:
+    def _energy_calibration(metadata: dict[str, Any]) -> tuple[float, float] | None:
+        """Read an energy axis only when its units and calibration are available."""
+        if (metadata.get("energy_units") != "eV"
+                or metadata.get("dispersion_units") != "eV/channel"):
+            return None
+        offset = metadata.get("start_energy", metadata.get("offset"))
+        dispersion = metadata.get("dispersion")
+        if isinstance(offset, (bool, np.bool_)) or isinstance(dispersion, (bool, np.bool_)):
+            return None
+        try:
+            offset, dispersion = float(offset), float(dispersion)
+        except (TypeError, ValueError, OverflowError):
+            return None
+        if not np.isfinite(offset) or not np.isfinite(dispersion) or dispersion <= 0:
+            return None
+        return offset, dispersion
+
+    @staticmethod
+    def _spectrum_to_png_bytes(
+        values: np.ndarray, labels: list[str] | None = None,
+        calibration: tuple[float, float] | None = None,
+    ) -> bytes:
         """Render a 1D spectrum as a PNG plot.
 
         With one label per value (the digital twin's per-element composition
         spectra) this draws a labeled bar chart; otherwise a line plot against
-        channel index, which is the only axis honestly known without calibration.
+        calibrated energy or channel index when calibration is unavailable.
         """
         counts = np.asarray(values, dtype=np.float64)
         figure, axes = plt.subplots(figsize=(6.0, 3.5), dpi=120)
@@ -284,8 +320,16 @@ class MCPServer:
                 axes.set_xlabel("element")
                 axes.set_ylabel("relative intensity")
             else:
-                axes.plot(np.arange(counts.size), counts, linewidth=1.0)
-                axes.set_xlabel("channel")
+                positions = np.arange(counts.size)
+                if calibration is not None:
+                    with np.errstate(over="ignore", invalid="ignore"):
+                        energy = calibration[0] + positions * calibration[1]
+                    if np.all(np.isfinite(energy)):
+                        positions = energy
+                    else:
+                        calibration = None
+                axes.plot(positions, counts, linewidth=1.0)
+                axes.set_xlabel("energy (eV)" if calibration is not None else "channel")
                 axes.set_ylabel("counts")
             figure.tight_layout()
             buffer = io.BytesIO()
@@ -321,7 +365,7 @@ class MCPServer:
                 if found is not None:
                     array, metadata = found
                     labels = self._element_labels(metadata)
-                    png = self._spectrum_to_png_bytes(array, labels)
+                    png = self._spectrum_to_png_bytes(array, labels, self._energy_calibration(metadata))
                     return MCPImage(data=png, format="png"), None
             dims = " or ".join({"image": "2D", "spectrum": "1D"}[k] for k in kinds)
             return None, f"no {dims} dataset was found under key {key!r} in Tiled"
@@ -557,13 +601,53 @@ class MCPServer:
 
         return wrapper
 
-    def _find_tools(self) -> dict[str, dict[str, tuple[Callable, CommandInfo]]]:
+    def _find_tools(self) -> dict[str, dict[str, dict[str, tuple[Callable, CommandInfo]]]]:
         """Discover tools by querying Tango DB for devices and their commands.
 
-        Returns a dict mapping dev_class -> command_name -> (func, cmd_info)
+        Returns a dict mapping dev_class -> device_name -> command_name -> (func, cmd_info).
         """
         devices = self._list_all_devices()
-        tools: dict[str, dict[str, tuple[Callable, CommandInfo]]] = {}
+        tools: dict[str, dict[str, dict[str, tuple[Callable, CommandInfo]]]] = {}
+        used_by: dict[str, set[str]] = {}
+        self._device_metadata = {}
+
+        # Read all the references to support devices from configured devices
+        property_devices = {self._normalize_device_name(name): name for name in devices}
+        try:
+            for name in self.database.get_device_name("*", "*"):
+                property_devices.setdefault(self._normalize_device_name(name), name)
+        except Exception as exc:
+            if self.verbose:
+                print(f"Could not list configured devices; using exported devices: {exc}")
+
+        # Create reverse reference from support devices to the devices that use them
+        for device_name in property_devices.values():
+            if self._is_admin_device(device_name):
+                continue
+            try:
+                properties = list(
+                    self.database.get_device_property_list(device_name, "*_device_address")
+                )
+                values = (
+                    self.database.get_device_property(device_name, properties)
+                    if properties else {}
+                )
+                for prop, addresses in values.items():
+                    if not prop.lower().endswith("_device_address"):
+                        continue
+                    if isinstance(addresses, str):
+                        addresses = [addresses]
+                    for address in addresses or ():
+                        target = self._normalize_device_name(address)
+                        if target:
+                            used_by.setdefault(target, set()).add(
+                                self._normalize_device_name(device_name)
+                            )
+            except Exception as exc:
+                if self.verbose:
+                    print(f"Could not read device properties for {device_name}: {exc}")
+
+        # Discover commands per device so devices of the same class don't overwrite each another
         for device_name in devices:
             if self._is_admin_device(device_name):
                 continue
@@ -580,6 +664,19 @@ class MCPServer:
             if self._is_blocked_class(dev_class):
                 continue
 
+            # Set instrument type if it exists
+            normalized_name = self._normalize_device_name(device_name)
+            try:
+                instrument_type = dev.read_attribute("instrument_type").value
+            except Exception:
+                instrument_type = None
+            self._device_metadata[device_name] = {
+                "device": normalized_name,
+                "device_class": dev_class,
+                "instrument_type": instrument_type,
+                "used_by": sorted(used_by.get(normalized_name, set())),
+            }
+
             try:
                 commands = dev.command_list_query()
             except Exception as exc:
@@ -587,6 +684,8 @@ class MCPServer:
                     print(f"Skipping {device_name}: failed to query commands ({exc})")
                 continue
 
+            # Filtering
+            device_tools = tools.setdefault(dev_class, {}).setdefault(device_name, {})
             for cmd in commands:
                 command_name = cmd.cmd_name
                 global_blocks = self.blocked_functions.get("*", [])
@@ -610,9 +709,7 @@ class MCPServer:
                             f"failed to resolve command ({exc})"
                         )
                     continue
-                if dev_class not in tools:
-                    tools[dev_class] = {}
-                tools[dev_class][command_name] = (func, cmd)
+                device_tools[command_name] = (func, cmd)
         return tools
 
     def setup(self, print_summary: bool = True):
@@ -624,17 +721,56 @@ class MCPServer:
         raw_tools = self._find_tools()
 
         wrapped_tools: dict[str, dict[str, Callable]] = {}
-        for dev_class in raw_tools:
+        registrations = []
+
+        # Reserve special names like list_devices so that adding another class can't rename them
+        classes = sorted(raw_tools, key=lambda cls: (len(raw_tools[cls]) != 1, cls))
+        used_names = {"get_data_from_key", "list_devices"}
+        for dev_class in classes:
             wrapped_tools[dev_class] = {}
-            for command_name, (func, cmd_info) in raw_tools[dev_class].items():
-                wrapped = self._create_wrapper(func, cmd_info, command_name, dev_class)
-                wrapped_tools[dev_class][command_name] = wrapped
+            families = [
+                self._normalize_device_name(device).split("/")[-2]
+                for device in raw_tools[dev_class]
+            ]
+            for device_name, commands in sorted(raw_tools[dev_class].items()):
+                for command_name, (func, cmd_info) in commands.items():
+                    wrapped = self._create_wrapper(func, cmd_info, command_name, dev_class)
+
+                    # Keep the original class_command name for a single device
+                    # For multiple devices add the family and possibly member
+                    if len(raw_tools[dev_class]) > 1:
+                        family_member = self._normalize_device_name(device_name).split("/")[-2:]
+                        if families.count(family_member[0]) > 1:
+                            discriminator = family_member
+                        else:
+                            discriminator = family_member[:1]
+                        name = "_".join([dev_class, *discriminator, command_name])
+                        wrapped.__name__ = re.sub(r"[^a-zA-Z0-9_]", "_", name)
+
+                    # Handle remaining name collisions with a number suffix
+                    name = wrapped.__name__
+                    suffix = 2
+                    while wrapped.__name__ in used_names:
+                        wrapped.__name__ = f"{name}_{suffix}"
+                        suffix += 1
+                    used_names.add(wrapped.__name__)
+                    wrapped.__qualname__ = wrapped.__name__
+
+                    # Preserve command keys for single-device classes
+                    # use the unique tool name when multiple devices share a class
+                    if len(raw_tools[dev_class]) == 1:
+                        key = command_name
+                    else:
+                        key = wrapped.__name__
+                    wrapped_tools[dev_class][key] = wrapped
+                    metadata = {**self._device_metadata[device_name], "command": command_name}
+                    registrations.append((dev_class, command_name, wrapped, metadata))
 
         self.tools = wrapped_tools
         if print_summary and self.verbose:
             print("Discovered tools by Tango class:")
             for dev_class in sorted(raw_tools):
-                command_names = sorted(raw_tools[dev_class].keys())
+                command_names = sorted(wrapped_tools[dev_class].keys())
                 print(f"- {dev_class}: {len(command_names)}")
                 for command_name in command_names:
                     print(f"    - {command_name}")
@@ -646,16 +782,16 @@ class MCPServer:
                 print(f"Registered native tool: {native_tool.__name__}")
 
         num_device_tools = 0
-        for dev_class in wrapped_tools:
-            for command_name, wrapped_func in wrapped_tools[dev_class].items():
-                try:
-                    tool_obj = Tool.from_function(wrapped_func)
-                    self.mcp.add_tool(tool_obj)
-                    num_device_tools += 1
-                except Exception as e:
-                    if self.verbose:
-                        print(f"Failed to wrap {dev_class}.{command_name}: {e}")
-                        traceback.print_exc()
+        for dev_class, command_name, wrapped_func, metadata in registrations:
+            try:
+                # MCP clients can select by device and command without parsing the tool name
+                tool_obj = Tool.from_function(wrapped_func, meta={"asyncroscopy": metadata})
+                self.mcp.add_tool(tool_obj)
+                num_device_tools += 1
+            except Exception as e:
+                if self.verbose:
+                    print(f"Failed to wrap {dev_class}.{command_name}: {e}")
+                    traceback.print_exc()
 
         # Printed unconditionally (unlike the verbose summary below) so GUIs can
         # parse the final count from stdout even when quiet mode is on.
